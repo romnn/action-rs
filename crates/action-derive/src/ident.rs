@@ -43,8 +43,8 @@ fn cased(name: &str, case: impl Fn(&str) -> String) -> String {
 
 /// Builds an identifier from a cased name, using `fallback` for a name without any letters.
 ///
-/// The fallback ends in `_`, which case conversion never produces, so it cannot clash with the
-/// name of another input.
+/// The fallback ends in `_`, which case conversion never produces, so only another name without
+/// letters can clash with it.
 ///
 /// A name that cannot start an identifier, such as one starting with a digit, gets a leading `_`.
 /// Keywords become raw identifiers, except the four that cannot, which get a trailing `_`.
