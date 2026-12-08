@@ -8,6 +8,8 @@
 //! A non-zero exit code fails with [`ExecError::Failed`] unless it is ignored.
 //!
 //! Running a tool needs a Tokio runtime with the IO and time drivers enabled.
+//! Why output is forwarded with blocking writes and tools resolve to absolute paths is recorded in
+//! [ADR 2](https://github.com/romnn/action-rs/blob/main/adr/0002-action-exec-forwards-output-with-blocking-writes.md).
 //!
 //! ```no_run
 //! # // Uses `no_run` because it needs `git` on the PATH.
