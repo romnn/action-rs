@@ -54,18 +54,31 @@ cfg_select! {
 pub use copy::{CopyOptions, ExistingFile, IntoDirectory, cp};
 pub use error::{Error, WhichError};
 pub use mkdir::mkdir_p;
-pub use mv::{ExistingDestination, MoveOptions, mv};
+pub use mv::{ExistingDestination, mv};
 pub use remove::rm_rf;
 pub use which::{find_in_path, which};
 
+use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Reads the metadata of `path`, following symbolic links, or `None` when nothing is there.
 async fn metadata(path: &Path) -> Result<Option<Metadata>, Error> {
-    match tokio::fs::metadata(path).await {
+    found(path, tokio::fs::metadata(path).await)
+}
+
+/// Reads the metadata of the entry `path` itself, or `None` when there is no such entry.
+///
+/// A symbolic link is described itself, so a dangling link counts as an entry.
+async fn entry_metadata(path: &Path) -> Result<Option<Metadata>, Error> {
+    found(path, tokio::fs::symlink_metadata(path).await)
+}
+
+fn found(path: &Path, metadata: io::Result<Metadata>) -> Result<Option<Metadata>, Error> {
+    match metadata {
         Ok(metadata) => Ok(Some(metadata)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(Error::Metadata {
             path: path.to_path_buf(),
             source,
@@ -73,12 +86,64 @@ async fn metadata(path: &Path) -> Result<Option<Metadata>, Error> {
     }
 }
 
-/// Returns the entry named after `source` inside the directory `dir`.
+/// Whether `a` and `b` name the same existing file, through links and hard links alike.
+async fn is_same_file(a: &Path, b: &Path) -> bool {
+    let (a, b) = (a.to_path_buf(), b.to_path_buf());
+    tokio::task::spawn_blocking(move || same_file::is_same_file(a, b))
+        .await
+        .is_ok_and(|same| same.unwrap_or(false))
+}
+
+/// Returns the final name of `path`, or `None` when its last raw component is `.`, `..` or a
+/// root, as in `src/.`.
 ///
-/// A `source` without a final name, such as `..`, stands for `dir` itself.
-fn entry_in(dir: &Path, source: &Path) -> PathBuf {
-    match source.file_name() {
-        Some(name) => dir.join(name),
-        None => dir.to_path_buf(),
+/// [`Path::file_name`] skips a trailing `.`, while `@actions/io` reads `src/.` as the contents of
+/// `src`.
+fn file_name(path: &Path) -> Option<&OsStr> {
+    let mut bytes = path.as_os_str().as_encoded_bytes();
+    while let Some((&last, rest)) = bytes.split_last()
+        && is_separator(last)
+    {
+        bytes = rest;
+    }
+    let ends_in_dot = bytes
+        .strip_suffix(b".")
+        .is_some_and(|rest| rest.last().is_none_or(|&byte| is_separator(byte)));
+    if ends_in_dot { None } else { path.file_name() }
+}
+
+fn is_separator(byte: u8) -> bool {
+    std::path::is_separator(char::from(byte))
+}
+
+/// Returns an unused hidden name next to `path`, for an entry that is renamed onto `path` or
+/// that holds what was at `path` until a replacement succeeds.
+fn temporary_sibling(path: &Path) -> PathBuf {
+    let mut name = OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(format!(".{}", uuid::Uuid::new_v4()));
+    path.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_name;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[test]
+    fn reads_a_trailing_dot_as_no_name() {
+        // Names
+        assert_eq!(file_name(Path::new("src")), Some(OsStr::new("src")));
+        assert_eq!(file_name(Path::new("a/src/")), Some(OsStr::new("src")));
+        assert_eq!(
+            file_name(Path::new("a/.hidden")),
+            Some(OsStr::new(".hidden"))
+        );
+
+        // No name
+        for path in [".", "src/.", "src/./", "..", "src/..", "/"] {
+            assert_eq!(file_name(Path::new(path)), None, "{path} has no name");
+        }
     }
 }

@@ -1,14 +1,15 @@
-use crate::{WhichError, platform};
+use crate::{WhichError, is_separator, platform};
 use action_core::env;
 use std::path::{Path, PathBuf};
 
-/// Returns the path the tool `tool` runs from, as a shell would find it in `PATH`.
+/// Returns the path the tool `tool` runs from: the first match [`find_in_path`] would return.
 ///
-/// It is the first match [`find_in_path`] returns.
+/// It stops at the first match, without checking the remaining directories of `PATH`.
 ///
 /// # Errors
 ///
-/// Returns [`WhichError`] when no executable file is found for `tool`.
+/// - [`WhichError::EmptyTool`] when `tool` is empty.
+/// - [`WhichError::NotFound`] when no executable file is found for `tool`.
 ///
 /// # Examples
 ///
@@ -24,60 +25,72 @@ use std::path::{Path, PathBuf};
 /// ```
 pub async fn which(env: &impl env::Read, tool: impl AsRef<Path>) -> Result<PathBuf, WhichError> {
     let tool = tool.as_ref();
-    find_in_path(env, tool)
-        .await
-        .into_iter()
-        .next()
-        .ok_or_else(|| WhichError {
-            tool: tool.to_path_buf(),
-        })
+    if tool.as_os_str().is_empty() {
+        return Err(WhichError::EmptyTool);
+    }
+    let executables = platform::Executables::from_env(env);
+    for candidate in candidates(env, tool) {
+        if let Some(found) = executables.find(&candidate).await {
+            return Ok(found);
+        }
+    }
+    Err(WhichError::NotFound {
+        tool: tool.to_path_buf(),
+    })
 }
 
 /// Returns every executable file for the tool `tool` in the directories of `PATH`, in their
 /// order.
 ///
 /// `PATH` and, on Windows, `PATHEXT` are read from `env`.
+/// An empty `tool` matches nothing.
 ///
 /// A rooted `tool`, such as `/usr/bin/git`, or on Windows `\git.exe` or `C:git.exe`, is only
 /// checked itself.
-/// Any other `tool` with a path separator matches nothing, and the current directory is never
-/// searched.
+/// Any other `tool` with a path separator, such as `sub/tool`, matches nothing, and is never
+/// searched in `PATH`.
+/// The current directory is only searched when `PATH` lists it.
 ///
+/// Like `@actions/io`, the check that a file is executable is a best-effort guess, not the
+/// operating system's verdict.
 /// On Windows, a file is executable when its extension is listed in `PATHEXT`, ignoring case, and
 /// each extension of `PATHEXT` is also tried appended to `tool`, returning the file name as it is
 /// spelled on disk.
-/// On other platforms, a file is executable when its mode lets the current user, the current
-/// group, or anybody execute it, judged by the owner and group of the file alone.
+/// On other platforms, a file is executable when its mode lets anybody execute it, or its owner or
+/// group when that is the current user or the current primary group.
+/// So a file of mode `0601` owned by the current user counts, though the system denies it to its
+/// owner, and supplementary groups do not count.
 /// A file whose metadata cannot be read counts as missing.
 pub async fn find_in_path(env: &impl env::Read, tool: impl AsRef<Path>) -> Vec<PathBuf> {
-    let tool = tool.as_ref();
     let executables = platform::Executables::from_env(env);
-
-    if platform::is_rooted(tool.as_os_str()) {
-        return executables.find(tool).await.into_iter().collect();
-    }
-    let has_separator = tool
-        .as_os_str()
-        .as_encoded_bytes()
-        .iter()
-        .any(|&byte| std::path::is_separator(char::from(byte)));
-    if has_separator {
-        return Vec::new();
-    }
-
-    let Some(path) = env.get("PATH") else {
-        return Vec::new();
-    };
     let mut matches = Vec::new();
-    for directory in std::env::split_paths(&path) {
-        if directory.as_os_str().is_empty() {
-            continue;
-        }
-        if let Some(found) = executables.find(&directory.join(tool)).await {
+    for candidate in candidates(env, tool.as_ref()) {
+        if let Some(found) = executables.find(&candidate).await {
             matches.push(found);
         }
     }
     matches
+}
+
+/// Returns the paths to check for `tool`, in order.
+fn candidates(env: &impl env::Read, tool: &Path) -> Vec<PathBuf> {
+    let bytes = tool.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    if platform::is_rooted(tool.as_os_str()) {
+        return vec![tool.to_path_buf()];
+    }
+    if bytes.iter().any(|&byte| is_separator(byte)) {
+        return Vec::new();
+    }
+    let Some(path) = env.get("PATH") else {
+        return Vec::new();
+    };
+    std::env::split_paths(&path)
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .map(|directory| directory.join(tool))
+        .collect()
 }
 
 #[cfg(test)]
@@ -85,7 +98,7 @@ mod tests {
     use super::{find_in_path, which};
     use crate::WhichError;
     use crate::platform::create_executable;
-    use crate::test_support::TempDir;
+    use crate::test_support::{TempDir, write};
     use action_core::env::EnvMap;
     use std::path::{Path, PathBuf};
 
@@ -123,7 +136,7 @@ mod tests {
         assert_eq!(find_in_path(&env, "tool").await, Vec::<PathBuf>::new());
         let result = which(&env, "tool").await;
         assert!(
-            matches!(&result, Err(WhichError { tool }) if tool == Path::new("tool")),
+            matches!(&result, Err(WhichError::NotFound { tool }) if tool == Path::new("tool")),
             "unexpected result {result:?}"
         );
     }
@@ -131,7 +144,9 @@ mod tests {
     #[tokio::test]
     async fn skips_directories_named_like_the_tool() {
         let temp = TempDir::new();
-        std::fs::create_dir(temp.path().join("tool")).expect("create directory");
+        // On Windows, the name has an executable extension, so only the file type rejects it.
+        let name = format!("tool{}", std::env::consts::EXE_SUFFIX);
+        std::fs::create_dir(temp.path().join(name)).expect("create directory");
         let env = env_with_path(&[temp.path()]);
 
         assert_eq!(find_in_path(&env, "tool").await, Vec::<PathBuf>::new());
@@ -167,5 +182,20 @@ mod tests {
             find_in_path(&EnvMap::default(), "tool").await,
             Vec::<PathBuf>::new()
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_an_empty_tool() {
+        let temp = TempDir::new();
+        // On Windows, an empty name with `.EXE` appended would name this file.
+        write(&temp.path().join(".EXE"), "");
+        let env = env_with_path(&[temp.path()]);
+
+        let result = which(&env, "").await;
+        assert!(
+            matches!(result, Err(WhichError::EmptyTool)),
+            "unexpected result {result:?}"
+        );
+        assert_eq!(find_in_path(&env, "").await, Vec::<PathBuf>::new());
     }
 }

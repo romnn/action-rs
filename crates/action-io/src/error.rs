@@ -28,31 +28,39 @@ pub enum Error {
         path: PathBuf,
     },
 
-    /// A file would be copied onto itself.
+    /// A file would be copied or moved onto itself, also through a link or a hard link.
     #[error("{} and {} are the same file", .from.display(), .to.display())]
     SameFile {
-        /// The source of the copy.
+        /// The source.
+        from: PathBuf,
+        /// The destination.
+        to: PathBuf,
+    },
+
+    /// A directory would be copied onto itself or into a directory inside it.
+    #[error(
+        "failed to copy {} to {}: the destination is the directory itself or inside it",
+        .from.display(),
+        .to.display()
+    )]
+    IntoItself {
+        /// The directory that was copied.
         from: PathBuf,
         /// The destination of the copy.
         to: PathBuf,
     },
 
-    /// Copying a file failed.
+    /// A directory would be copied to a symbolic link, which the copy does not follow.
+    #[error("failed to copy a directory to {}: it is a symbolic link", .path.display())]
+    DestinationIsLink {
+        /// The link.
+        path: PathBuf,
+    },
+
+    /// Copying a file or recreating a symbolic link failed.
     #[error("failed to copy {} to {}", .from.display(), .to.display())]
     Copy {
         /// The source of the copy.
-        from: PathBuf,
-        /// The destination of the copy.
-        to: PathBuf,
-        /// The cause.
-        #[source]
-        source: io::Error,
-    },
-
-    /// Reading a symbolic link or creating its copy failed.
-    #[error("failed to copy the symbolic link {} to {}", .from.display(), .to.display())]
-    CopyLink {
-        /// The link that was copied.
         from: PathBuf,
         /// The destination of the copy.
         to: PathBuf,
@@ -91,6 +99,17 @@ pub enum Error {
         source: io::Error,
     },
 
+    /// An empty path was given.
+    #[error("the path is empty")]
+    EmptyPath,
+
+    /// The source of a move ends in `.`, `..` or a root rather than a name, as in `src/.`.
+    #[error("failed to move {}: it does not end in a name", .path.display())]
+    SourceWithoutName {
+        /// The source.
+        path: PathBuf,
+    },
+
     /// The destination of a move exists, and the move must not replace it.
     #[error("failed to move to {}: the destination already exists", .path.display())]
     DestinationExists {
@@ -121,13 +140,20 @@ pub enum Error {
     },
 }
 
-/// No executable file is found for the tool [`which`](crate::which) looks for.
-///
-/// On Windows, an executable file has an extension listed in `PATHEXT`.
-/// On other platforms, its mode must let the current user execute it.
+/// Failure of [`which`](crate::which) to find a tool.
 #[derive(Debug, thiserror::Error)]
-#[error("unable to locate the executable file {}", .tool.display())]
-pub struct WhichError {
-    /// The tool as it was given.
-    pub tool: PathBuf,
+pub enum WhichError {
+    /// The tool name is empty.
+    #[error("the tool name is empty")]
+    EmptyTool,
+
+    /// No executable file is found for the tool.
+    ///
+    /// On Windows, an executable file has an extension listed in `PATHEXT`.
+    /// On other platforms, its mode must let the current user execute it.
+    #[error("unable to locate the executable file {}", .tool.display())]
+    NotFound {
+        /// The tool as it was given.
+        tool: PathBuf,
+    },
 }

@@ -1,4 +1,4 @@
-//! The parts that differ on Windows: links, file identity and how a tool is found.
+//! The parts that differ on Windows: removal, links and how a tool is found.
 
 use action_core::env;
 use std::ffi::{OsStr, OsString};
@@ -6,33 +6,102 @@ use std::fs::FileType;
 use std::io;
 use std::os::windows::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-/// Whether `file_type` is a link to a directory, which Windows removes like a directory.
-pub(crate) fn is_dir_link(file_type: FileType) -> bool {
-    file_type.is_symlink_dir()
-}
+/// How often a removal is retried after a transient failure, as in `@actions/io`.
+const REMOVE_RETRIES: u32 = 3;
 
-/// Creates the symbolic link `link` to `target`, of the same kind as the link of type
-/// `file_type` it copies.
+/// How long a removal waits before each retry, as in `@actions/io`.
+const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(300);
+
+/// The Windows error for a file another process holds open without sharing it.
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// Removes the file, symbolic link, junction or directory tree `path`, never following a link.
 ///
-/// `@actions/io` creates a junction instead, which only works for a directory.
-pub(crate) async fn symlink(target: &Path, link: &Path, file_type: FileType) -> io::Result<()> {
-    if file_type.is_symlink_dir() {
-        tokio::fs::symlink_dir(target, link).await
+/// A removal that fails because the file is held open or access is denied is retried.
+/// Before each retry after a denied access, the read-only attribute is cleared from `path` and
+/// everything in it, which the standard library cannot remove on file systems such as FAT32.
+pub(crate) async fn remove(path: &Path) -> io::Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut retries = 0;
+        loop {
+            let err = match remove_once(&path) {
+                Ok(()) => return Ok(()),
+                Err(err) => err,
+            };
+            let denied = err.kind() == io::ErrorKind::PermissionDenied;
+            if retries == REMOVE_RETRIES
+                || !(denied || err.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+            {
+                return Err(err);
+            }
+            retries += 1;
+            std::thread::sleep(REMOVE_RETRY_DELAY);
+            if denied {
+                clear_read_only(&path)?;
+            }
+        }
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+fn remove_once(path: &Path) -> io::Result<()> {
+    let file_type = std::fs::symlink_metadata(path)?.file_type();
+    if file_type.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else if file_type.is_symlink_dir() {
+        // A link to a directory, a junction included, is removed like an empty directory.
+        std::fs::remove_dir(path)
     } else {
-        tokio::fs::symlink_file(target, link).await
+        std::fs::remove_file(path)
     }
 }
 
-/// Whether `a` and `b` are the same existing file, also through links.
-pub(crate) async fn is_same_file(a: &Path, b: &Path) -> bool {
-    match (
-        tokio::fs::canonicalize(a).await,
-        tokio::fs::canonicalize(b).await,
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+/// Clears the read-only attribute of `path` and of everything in it, without following links.
+fn clear_read_only(path: &Path) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.is_symlink() {
+        return Ok(());
     }
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            clear_read_only(&entry?.path())?;
+        }
+    }
+    let mut permissions = metadata.permissions();
+    if permissions.readonly() {
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "on Windows this only clears the read-only attribute, so the entry can be removed"
+        )]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+/// Creates the link `link` to `target`, of the same kind as the link of type `file_type` it
+/// copies.
+///
+/// A link to a directory becomes a junction, as in `@actions/io`, since a directory symbolic link
+/// needs privileges a normal account lacks.
+/// The junction gets an absolute target, resolving a relative one from the directory of `link`.
+pub(crate) async fn symlink(target: &Path, link: &Path, file_type: FileType) -> io::Result<()> {
+    if !file_type.is_symlink_dir() {
+        return tokio::fs::symlink_file(target, link).await;
+    }
+    let target = match link.parent() {
+        Some(parent) => parent.join(target),
+        None => target.to_path_buf(),
+    };
+    let target = std::path::absolute(target)?;
+    let link = link.to_path_buf();
+    tokio::task::spawn_blocking(move || junction::create(target, link))
+        .await
+        .map_err(io::Error::other)?
 }
 
 /// Whether `tool` is rooted, like `\tool`, `\\server\share\tool`, `C:tool` or `C:\tool`, with
@@ -102,6 +171,9 @@ async fn is_file(path: &Path) -> bool {
 
 /// Returns `path` with its file name as the directory spells it, since an extension from
 /// `PATHEXT` may differ from it in case.
+///
+/// An entry spelled exactly like `path` wins, as in a case-sensitive directory only that entry
+/// can be the file that was found.
 async fn spelled_on_disk(path: &Path) -> PathBuf {
     let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
         return path.to_path_buf();
@@ -109,13 +181,17 @@ async fn spelled_on_disk(path: &Path) -> PathBuf {
     let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
         return path.to_path_buf();
     };
+    let mut spelled = None;
     while let Ok(Some(entry)) = entries.next_entry().await {
         let entry_name = entry.file_name();
-        if entry_name.eq_ignore_ascii_case(name) {
-            return directory.join(entry_name);
+        if entry_name == name {
+            return path.to_path_buf();
+        }
+        if spelled.is_none() && entry_name.eq_ignore_ascii_case(name) {
+            spelled = Some(directory.join(entry_name));
         }
     }
-    path.to_path_buf()
+    spelled.unwrap_or_else(|| path.to_path_buf())
 }
 
 /// Creates the executable file `name` with the extension `.exe` in `dir`, creating `dir` if
@@ -130,8 +206,8 @@ pub(crate) fn create_executable(dir: &Path, name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::is_rooted;
-    use crate::find_in_path;
-    use crate::test_support::{TempDir, write};
+    use crate::test_support::{TempDir, read, write};
+    use crate::{CopyOptions, cp, find_in_path, rm_rf};
     use action_core::env::EnvMap;
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
@@ -207,5 +283,68 @@ mod tests {
         let env = EnvMap::from_iter([("PATH", temp.path())]);
 
         assert_eq!(find_in_path(&env, "tool").await, Vec::<PathBuf>::new());
+    }
+
+    #[tokio::test]
+    async fn copies_a_junction_as_a_junction() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source");
+        let dest = temp.path().join("dest");
+        write(&source.join("dir").join("file.txt"), "contents");
+        junction::create(source.join("dir"), source.join("link")).expect("create junction");
+
+        let options = CopyOptions {
+            recursive: true,
+            ..CopyOptions::default()
+        };
+        cp(&source, &dest, options).await.expect("copy tree");
+
+        // The copy is a junction to the same directory, not a copy of its contents.
+        assert!(junction::exists(dest.join("link")).expect("check junction"));
+        assert!(
+            same_file::is_same_file(
+                junction::get_target(dest.join("link")).expect("read junction"),
+                source.join("dir")
+            )
+            .expect("compare targets")
+        );
+        assert_eq!(read(&dest.join("link").join("file.txt")), "contents");
+    }
+
+    #[tokio::test]
+    async fn removes_a_junction_but_not_its_target() {
+        let temp = TempDir::new();
+        let dir = temp.path().join("dir");
+        write(&dir.join("file.txt"), "contents");
+        let link = temp.path().join("link");
+        junction::create(&dir, &link).expect("create junction");
+
+        rm_rf(&link).await.expect("remove junction");
+        assert!(link.symlink_metadata().is_err());
+        assert_eq!(read(&dir.join("file.txt")), "contents");
+    }
+
+    #[tokio::test]
+    async fn removes_read_only_files() {
+        let temp = TempDir::new();
+        let file = temp.path().join("file.txt");
+        let dir = temp.path().join("dir");
+        let nested = dir.join("nested.txt");
+        write(&file, "contents");
+        write(&nested, "contents");
+        for path in [&file, &nested] {
+            let mut permissions = std::fs::metadata(path)
+                .expect("read metadata")
+                .permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(path, permissions).expect("make read-only");
+        }
+
+        rm_rf(&file).await.expect("remove read-only file");
+        rm_rf(&dir)
+            .await
+            .expect("remove directory with a read-only file");
+        assert!(!file.exists());
+        assert!(!dir.exists());
     }
 }

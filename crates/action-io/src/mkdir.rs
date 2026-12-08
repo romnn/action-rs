@@ -7,10 +7,14 @@ use std::path::Path;
 ///
 /// # Errors
 ///
-/// Returns [`Error::CreateDir`] when a directory cannot be created, for example because `path` or
-/// one of its parents is a file.
+/// - [`Error::EmptyPath`] when `path` is empty, which the standard library would accept as done.
+/// - [`Error::CreateDir`] when a directory cannot be created, for example because `path` or one of
+///   its parents is a file.
 pub async fn mkdir_p(path: impl AsRef<Path>) -> Result<(), Error> {
     let path = path.as_ref();
+    if path.as_os_str().is_empty() {
+        return Err(Error::EmptyPath);
+    }
     tokio::fs::create_dir_all(path)
         .await
         .map_err(|source| Error::CreateDir {
@@ -47,6 +51,15 @@ mod tests {
         let result = mkdir_p(file.join("dir")).await;
         assert!(
             matches!(result, Err(Error::CreateDir { .. })),
+            "unexpected result {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_an_empty_path() {
+        let result = mkdir_p("").await;
+        assert!(
+            matches!(result, Err(Error::EmptyPath)),
             "unexpected result {result:?}"
         );
     }

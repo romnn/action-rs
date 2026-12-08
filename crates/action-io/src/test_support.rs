@@ -1,25 +1,13 @@
 //! Fixtures shared by the tests of this crate.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A fresh directory under the temporary directory, removed with everything in it when dropped.
 pub(crate) struct TempDir(PathBuf);
 
 impl TempDir {
     pub(crate) fn new() -> Self {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("read the clock")
-            .as_nanos();
-        let name = format!(
-            "action-io-{}-{nanos}-{}",
-            std::process::id(),
-            COUNT.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = std::env::temp_dir().join(name);
+        let path = std::env::temp_dir().join(format!("action-io-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&path).expect("create temporary directory");
         Self(path)
     }

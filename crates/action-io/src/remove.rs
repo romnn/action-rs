@@ -1,49 +1,33 @@
 use crate::{Error, platform};
-use std::fs::FileType;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Removes the file, symbolic link or directory tree at `path`, as `rm -rf` does.
 ///
 /// A missing `path` is not an error.
-/// A symbolic link is removed itself, never what it points to.
+/// A symbolic link is removed itself, never what it points to, even when `path` ends in a
+/// separator, as in `link/`.
 ///
-/// On Windows, the standard library retries removing an entry that another process briefly holds
-/// open, which is what the retries of `@actions/io` are for.
+/// On Windows, a removal that fails because another process holds the file open or because access
+/// is denied is retried three times, 300 ms apart, as in `@actions/io`.
+/// Before each retry after a denied access, the read-only attribute is cleared from `path` and
+/// everything in it.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Remove`] when something at `path` cannot be removed.
 pub async fn rm_rf(path: impl AsRef<Path>) -> Result<(), Error> {
     let path = path.as_ref();
-    match remove(path).await {
+    // Rebuild the path from its components, which drops a trailing separator.
+    // The OS resolves `link/` to the directory the link points to, and would empty it.
+    let entry: PathBuf = path.components().collect();
+    match platform::remove(&entry).await {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(Error::Remove {
             path: path.to_path_buf(),
             source,
         }),
-    }
-}
-
-async fn remove(path: &Path) -> io::Result<()> {
-    let file_type = tokio::fs::symlink_metadata(path).await?.file_type();
-    if file_type.is_dir() {
-        tokio::fs::remove_dir_all(path).await
-    } else {
-        remove_entry(path, file_type).await
-    }
-}
-
-/// Removes the file or symbolic link `path` of type `file_type`.
-///
-/// A directory fails to be removed, so its contents are never lost.
-pub(crate) async fn remove_entry(path: &Path, file_type: FileType) -> io::Result<()> {
-    // Windows removes a link to a directory like a directory.
-    if platform::is_dir_link(file_type) {
-        tokio::fs::remove_dir(path).await
-    } else {
-        tokio::fs::remove_file(path).await
     }
 }
 
