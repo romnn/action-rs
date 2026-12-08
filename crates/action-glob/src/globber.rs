@@ -1,9 +1,10 @@
 //! The globber, which walks the file system for the paths that match its patterns.
 
-use crate::pattern::{ItemPath, MatchKind, Pattern, PatternError, fold_case};
-use crate::platform;
+use crate::pattern::{ItemPath, MatchKind, Pattern, PatternError};
+use crate::platform::{self, IGNORE_CASE};
 use action_core::env;
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -36,7 +37,7 @@ pub enum GlobError {
 /// ```
 /// use action_glob::GlobOptions;
 ///
-/// // Match only files, and do not follow symbolic links, as when deleting the matches.
+/// // Match only files, without following symbolic links below the literal start of a pattern.
 /// let options = GlobOptions::default()
 ///     .match_directories(false)
 ///     .follow_symbolic_links(false);
@@ -67,7 +68,12 @@ impl GlobOptions {
     ///
     /// A followed link to a directory is searched like the directory, and a link that leads back
     /// to a directory already being searched is skipped.
-    /// Turn it off when deleting the matches, so the targets of links are not touched.
+    ///
+    /// Off, the walk does not descend through links it finds, but the search path, the literal
+    /// directory before the first glob of a pattern, is opened as the operating system resolves
+    /// it.
+    /// So `link/cache/*` lists the target of `link` even when links are not followed.
+    /// Before deleting matches, make sure no component of that literal prefix is a link.
     #[must_use]
     pub fn follow_symbolic_links(mut self, follow: bool) -> Self {
         self.follow_symbolic_links = follow;
@@ -103,8 +109,11 @@ impl GlobOptions {
     }
 
     /// Sets whether files and directories whose names start with `.` are left out, along with
-    /// everything below them, off by default.
+    /// everything the walk would find below them, off by default.
     ///
+    /// Only the name of each path the walk visits is checked, and the walk starts at the search
+    /// path, the literal directory before the first glob of a pattern.
+    /// So `.hidden/sub/*` still matches the files in `.hidden/sub`.
     /// The hidden attribute of Windows does not count.
     #[must_use]
     pub fn exclude_hidden_files(mut self, exclude: bool) -> Self {
@@ -113,12 +122,13 @@ impl GlobOptions {
     }
 }
 
-/// Finds the files and directories that match a list of patterns.
+/// Finds the files and directories that match a list of patterns, as `@actions/glob` 0.7.0 does.
 ///
 /// The patterns are text with one pattern per line, as `@actions/glob` takes them:
 ///
-/// - Leading and trailing whitespace is trimmed, and empty lines and lines starting with `#` are
-///   ignored.
+/// - Leading and trailing whitespace is trimmed as JavaScript trims it, and empty lines and
+///   lines starting with `#` are ignored.
+///   On Windows, a lone `\r` also ends a line.
 /// - A leading `!` negates the pattern, removing what it matches from what earlier patterns
 ///   matched.
 ///   Later patterns win.
@@ -135,12 +145,16 @@ impl GlobOptions {
 ///
 /// Names match without regard to case on Windows, and with case elsewhere, macOS included.
 ///
-/// The walk starts at the literal directory before the first glob of each pattern, so
-/// `/src/**/*.rs` reads only below `/src`.
+/// The walk starts at the search path of each pattern, the literal directory before its first
+/// glob, so `/src/**/*.rs` reads only below `/src`.
+/// The search path is inferred as `@actions/glob` infers it, which reads some bracket expressions
+/// differently from the matcher: `[]x]` is the literal name `[]x]` and `[!]` the literal name `!`.
+/// Such a pattern matches nothing, as with `@actions/glob`.
+///
+/// See the [crate documentation](crate) for where this port differs from `@actions/glob`.
 #[derive(Debug, Clone)]
 pub struct Globber {
     options: GlobOptions,
-    /// The patterns as matched: each parsed pattern, followed by its implicit descendants.
     patterns: Vec<Pattern>,
     search_paths: Vec<PathBuf>,
 }
@@ -159,29 +173,24 @@ impl Globber {
         options: GlobOptions,
         env: &impl env::Read,
     ) -> Result<Self, PatternError> {
-        let mut parsed = Vec::new();
-        for line in patterns.lines().map(str::trim) {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let pattern = Pattern::parse(line, env)?;
-            let descendants = options
-                .implicit_descendants
-                .then(|| pattern.implicit_descendants())
-                .flatten();
-            parsed.push(pattern);
-            parsed.extend(descendants);
-        }
-        let search_paths = search_paths(&parsed);
+        // Windows also ends a line at a lone `\r`, and elsewhere trimming removes a `\r`.
+        let lines = patterns
+            .split(|c| c == '\n' || cfg!(windows) && c == '\r')
+            .map(action_core::input::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'));
+        let patterns = lines
+            .map(|line| Pattern::parse(line, options.implicit_descendants, env))
+            .collect::<Result<Vec<_>, _>>()?;
+        let search_paths = search_paths(&patterns);
         Ok(Self {
             options,
-            patterns: parsed,
+            patterns,
             search_paths,
         })
     }
 
-    /// Returns the directories the walk starts at: the literal directory before the first glob of
-    /// each pattern that is not negated.
+    /// Returns the directories the walk starts at: the search path of each pattern that is not
+    /// negated.
     ///
     /// Duplicates and directories below another one are left out, so `/foo/*` and `/foo/bar/*`
     /// give `/foo`.
@@ -207,6 +216,8 @@ impl Globber {
     ///
     /// The walk is depth first, from each search path in turn, with a directory before its
     /// descendants.
+    /// A directory is listed only when the walk moves past it, so a matching directory is
+    /// yielded even if listing it then fails.
     /// On Unix the entries of a directory are in the order of their bytes, and on Windows in the
     /// order the file system lists them, as `@actions/glob` orders them.
     ///
@@ -218,33 +229,39 @@ impl Globber {
     pub fn walk(&self) -> Walk<'_> {
         Walk {
             globber: self,
-            pending_search_paths: Some(&self.search_paths),
-            stack: Vec::new(),
-            traversal_chain: Vec::new(),
+            search_paths: None,
+            directories: Vec::new(),
         }
     }
 }
 
-/// Returns the search paths of the patterns that are not negated, leaving out duplicates and paths
-/// below another search path.
+/// Returns the search paths of the patterns that are not negated, in order, leaving out
+/// duplicates and paths below another search path.
 fn search_paths(patterns: &[Pattern]) -> Vec<PathBuf> {
-    let paths: Vec<PathBuf> = patterns
-        .iter()
-        .filter(|pattern| !pattern.negate)
-        .map(Pattern::search_path)
+    // `@actions/glob` compares the search paths in upper case on Windows.
+    let key = |path: &Path| {
+        if IGNORE_CASE {
+            PathBuf::from(path.to_string_lossy().to_uppercase())
+        } else {
+            path.to_path_buf()
+        }
+    };
+    let positive = || patterns.iter().filter(|pattern| !pattern.negate);
+
+    // Whether each search path is in the result yet
+    let mut included: HashMap<PathBuf, bool> = positive()
+        .map(|pattern| (key(&pattern.search_path), false))
         .collect();
-    let key = |path: &Path| PathBuf::from(fold_case(&path.to_string_lossy()));
-    let candidates: HashSet<PathBuf> = paths.iter().map(|path| key(path)).collect();
-    let mut included = HashSet::new();
     let mut result = Vec::new();
-    for path in paths {
-        let path_key = key(&path);
+    for pattern in positive() {
+        let path_key = key(&pattern.search_path);
         let has_ancestor = path_key
             .ancestors()
             .skip(1)
-            .any(|ancestor| candidates.contains(ancestor));
-        if !has_ancestor && included.insert(path_key) {
-            result.push(path);
+            .any(|ancestor| included.contains_key(ancestor));
+        if !has_ancestor && let Some(included @ false) = included.get_mut(&path_key) {
+            *included = true;
+            result.push(pattern.search_path.clone());
         }
     }
     result
@@ -254,96 +271,116 @@ fn search_paths(patterns: &[Pattern]) -> Vec<PathBuf> {
 #[derive(Debug)]
 pub struct Walk<'a> {
     globber: &'a Globber,
-    /// The search paths, until the first call to `next` checks which exist.
-    pending_search_paths: Option<&'a [PathBuf]>,
-    /// The paths still to visit, the next one last.
-    stack: Vec<SearchState>,
-    /// The real paths of the directories from a search path down to the current item, to detect
-    /// symbolic link cycles.
-    traversal_chain: Vec<PathBuf>,
+    /// The search paths that exist and are still to walk, read on the first call to `next`.
+    search_paths: Option<std::vec::IntoIter<PathBuf>>,
+    /// The directories from a search path down to the item being visited.
+    directories: Vec<Directory>,
 }
 
+/// A directory the walk is inside.
 #[derive(Debug)]
-struct SearchState {
+struct Directory {
     path: PathBuf,
-    /// The depth below the search path, which is at depth 1.
-    level: usize,
+    /// The real path while symbolic links are followed, to detect cycles.
+    real_path: Option<PathBuf>,
+    /// The names still to visit, listed when the walk first moves past the directory.
+    entries: Option<std::vec::IntoIter<OsString>>,
+}
+
+impl Directory {
+    /// Returns the path of the next entry to visit, listing the directory first if needed.
+    fn next_entry(&mut self) -> Result<Option<PathBuf>, GlobError> {
+        if self.entries.is_none() {
+            let mut names = fs::read_dir(&self.path)
+                .and_then(|entries| {
+                    entries
+                        .map(|entry| entry.map(|entry| entry.file_name()))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .map_err(|source| GlobError::Io {
+                    path: self.path.clone(),
+                    source,
+                })?;
+            platform::order_entries(&mut names);
+            self.entries = Some(names.into_iter());
+        }
+        let name = self.entries.as_mut().and_then(Iterator::next);
+        Ok(name.map(|name| self.path.join(name)))
+    }
 }
 
 impl Iterator for Walk<'_> {
     type Item = Result<PathBuf, GlobError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(search_paths) = self.pending_search_paths.take()
-            && let Err(err) = self.push_search_paths(search_paths)
-        {
-            return Some(Err(err));
-        }
-        while let Some(item) = self.stack.pop() {
-            match self.visit(item) {
-                Ok(Some(path)) => return Some(Ok(path)),
-                Ok(None) => {}
-                Err(err) => {
-                    self.stack.clear();
-                    return Some(Err(err));
-                }
+        match self.step() {
+            Ok(path) => path.map(Ok),
+            Err(err) => {
+                self.search_paths = Some(Vec::new().into_iter());
+                self.directories.clear();
+                Some(Err(err))
             }
         }
-        None
     }
 }
 
 impl Walk<'_> {
-    /// Pushes the search paths that exist, the first one last so it is visited first.
-    fn push_search_paths(&mut self, search_paths: &[PathBuf]) -> Result<(), GlobError> {
-        for path in search_paths.iter().rev() {
-            // A broken symbolic link is detected later, when following links.
-            match fs::symlink_metadata(path) {
-                Ok(_) => self.stack.push(SearchState {
-                    path: path.clone(),
-                    level: 1,
-                }),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => {
-                    self.stack.clear();
-                    return Err(GlobError::Io {
-                        path: path.clone(),
-                        source,
-                    });
-                }
+    /// Visits paths until one matches, and returns it, or `None` when the walk is done.
+    fn step(&mut self) -> Result<Option<PathBuf>, GlobError> {
+        if self.search_paths.is_none() {
+            self.search_paths = Some(existing_search_paths(&self.globber.search_paths)?);
+        }
+        loop {
+            let path = if let Some(directory) = self.directories.last_mut() {
+                let Some(path) = directory.next_entry()? else {
+                    self.directories.pop();
+                    continue;
+                };
+                path
+            } else {
+                let Some(path) = self.search_paths.as_mut().and_then(Iterator::next) else {
+                    return Ok(None);
+                };
+                path
+            };
+            if let Some(path) = self.visit(path)? {
+                return Ok(Some(path));
             }
         }
-        Ok(())
     }
 
-    /// Visits one path, pushing its children to visit, and returns it if it matches.
-    fn visit(&mut self, item: SearchState) -> Result<Option<PathBuf>, GlobError> {
+    /// Visits one path, entering it if it is a directory, and returns it if it matches.
+    fn visit(&mut self, path: PathBuf) -> Result<Option<PathBuf>, GlobError> {
         let options = self.globber.options;
 
         // Match
-        let text = item.path.to_string_lossy();
-        let Some(item_path) = ItemPath::parse(&text) else {
+        let text = path.to_string_lossy();
+        let Some(item) = ItemPath::parse(&text) else {
             return Ok(None);
         };
-        let kind = self.match_kind(&item_path);
+        let patterns = &self.globber.patterns;
+        let kind = patterns.iter().fold(MatchKind::default(), |kind, pattern| {
+            if pattern.negate {
+                kind.difference(pattern.matches(&item))
+            } else {
+                kind.union(pattern.matches(&item))
+            }
+        });
         let partial_match = kind.any()
-            || self
-                .globber
-                .patterns
+            || patterns
                 .iter()
-                .any(|pattern| !pattern.negate && pattern.partial_match(&item_path));
+                .any(|pattern| !pattern.negate && pattern.partial_match(&item));
         if !partial_match {
             return Ok(None);
         }
 
-        // Broken symbolic link, symbolic link cycle, or no longer exists
-        let Some(metadata) = self.stat(&item)? else {
+        // Broken symbolic link, or no longer exists
+        let Some(metadata) = self.stat(&path)? else {
             return Ok(None);
         };
 
         // Hidden file or directory
-        let is_hidden = item
-            .path
+        let is_hidden = path
             .file_name()
             .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
         if options.exclude_hidden_files && is_hidden {
@@ -352,78 +389,81 @@ impl Walk<'_> {
 
         // File
         if !metadata.is_dir() {
-            return Ok(kind.file.then_some(item.path));
+            return Ok(kind.file.then_some(path));
         }
 
-        // Directory, whose children are visited in order after it
-        let mut names = fs::read_dir(&item.path)
-            .and_then(|entries| {
-                entries
-                    .map(|entry| entry.map(|entry| entry.file_name()))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .map_err(|source| GlobError::Io {
-                path: item.path.clone(),
+        // Directory, unless a symbolic link cycle leads back to an ancestor
+        let real_path = if options.follow_symbolic_links {
+            let real_path = fs::canonicalize(&path).map_err(|source| GlobError::Io {
+                path: path.clone(),
                 source,
             })?;
-        platform::order_entries(&mut names);
-        self.stack
-            .extend(names.iter().rev().map(|name| SearchState {
-                path: item.path.join(name),
-                level: item.level + 1,
-            }));
-        Ok((kind.directory && options.match_directories).then_some(item.path))
-    }
-
-    /// Returns the kinds of item a path matches as, with later patterns winning.
-    fn match_kind(&self, item: &ItemPath<'_>) -> MatchKind {
-        self.globber
-            .patterns
-            .iter()
-            .fold(MatchKind::default(), |kind, pattern| {
-                if pattern.negate {
-                    kind.difference(pattern.matches(item))
-                } else {
-                    kind.union(pattern.matches(item))
-                }
-            })
-    }
-
-    /// Returns the metadata of a path, or `None` for a broken symbolic link that is omitted or a
-    /// directory that a symbolic link cycle leads back to.
-    fn stat(&mut self, item: &SearchState) -> Result<Option<Metadata>, GlobError> {
-        let io_error = |source| GlobError::Io {
-            path: item.path.clone(),
-            source,
-        };
-        let options = self.globber.options;
-        if !options.follow_symbolic_links {
-            return fs::symlink_metadata(&item.path).map(Some).map_err(io_error);
-        }
-
-        let metadata = match fs::metadata(&item.path) {
-            Ok(metadata) => metadata,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                if options.omit_broken_symbolic_links {
-                    return Ok(None);
-                }
-                return Err(GlobError::BrokenSymbolicLink {
-                    path: item.path.clone(),
-                });
-            }
-            Err(err) => return Err(io_error(err)),
-        };
-        if metadata.is_dir() {
-            // Keep the real paths of the ancestors of this item only
-            let real_path = fs::canonicalize(&item.path).map_err(io_error)?;
-            self.traversal_chain.truncate(item.level.saturating_sub(1));
-            if self.traversal_chain.contains(&real_path) {
+            let is_cycle = self
+                .directories
+                .iter()
+                .any(|directory| directory.real_path.as_ref() == Some(&real_path));
+            if is_cycle {
                 return Ok(None);
             }
-            self.traversal_chain.push(real_path);
-        }
-        Ok(Some(metadata))
+            Some(real_path)
+        } else {
+            None
+        };
+        let matched = kind.directory && options.match_directories;
+        self.directories.push(Directory {
+            path: path.clone(),
+            real_path,
+            entries: None,
+        });
+        Ok(matched.then_some(path))
     }
+
+    /// Returns the metadata of a path, following symbolic links if the options say so, or `None`
+    /// for a broken symbolic link that is omitted.
+    fn stat(&self, path: &Path) -> Result<Option<Metadata>, GlobError> {
+        let options = self.globber.options;
+        let io_error = |source| GlobError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        if !options.follow_symbolic_links {
+            return fs::symlink_metadata(path).map(Some).map_err(io_error);
+        }
+        match fs::metadata(path) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if options.omit_broken_symbolic_links {
+                    Ok(None)
+                } else {
+                    Err(GlobError::BrokenSymbolicLink {
+                        path: path.to_path_buf(),
+                    })
+                }
+            }
+            Err(err) => Err(io_error(err)),
+        }
+    }
+}
+
+/// Returns the search paths that exist, as `@actions/glob` checks them before the walk.
+fn existing_search_paths(
+    search_paths: &[PathBuf],
+) -> Result<std::vec::IntoIter<PathBuf>, GlobError> {
+    let mut existing = Vec::new();
+    for path in search_paths {
+        // A broken symbolic link is detected later, when following links.
+        match fs::symlink_metadata(path) {
+            Ok(_) => existing.push(path.clone()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(GlobError::Io {
+                    path: path.clone(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(existing.into_iter())
 }
 
 #[cfg(test)]
@@ -702,20 +742,60 @@ mod tests {
         assert_eq!(found, [dir.path().to_path_buf(), dir.join("parent"), file]);
     }
 
+    /// A matching directory is yielded before the walk lists it, so it is returned even when
+    /// listing it fails, which the next call reports.
+    #[cfg(unix)]
     #[test]
-    fn walk_yields_matches_one_at_a_time() {
+    fn a_matching_directory_is_yielded_before_listing_it_fails() {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt as _;
+
         let dir = TempDir::new();
-        let a = dir.file("a", "");
-        let b = dir.file("b", "");
+        let locked = dir.dir("locked");
+        fs::set_permissions(&locked, Permissions::from_mode(0o000)).expect("lock directory");
+        let unlock = || {
+            fs::set_permissions(&locked, Permissions::from_mode(0o755)).expect("unlock directory");
+        };
+        if fs::read_dir(&locked).is_ok() {
+            unlock();
+            eprintln!("skipped: permissions are not enforced for this user");
+            return;
+        }
+
         let globber = Globber::new(
-            &dir.pattern("*"),
+            &dir.pattern("locked"),
             GlobOptions::default(),
             &EnvMap::default(),
         )
         .expect("valid patterns");
         let mut walk = globber.walk();
-        assert_eq!(walk.next().transpose().expect("walk"), Some(a));
-        assert_eq!(walk.next().transpose().expect("walk"), Some(b));
-        assert_eq!(walk.next().transpose().expect("walk"), None);
+        let first = walk.next();
+        let second = walk.next();
+        let third = walk.next();
+        unlock();
+
+        assert!(matches!(first, Some(Ok(path)) if path == locked));
+        assert!(matches!(second, Some(Err(GlobError::Io { path, .. })) if path == locked));
+        assert!(third.is_none(), "the walk ends after an error");
+    }
+
+    #[test]
+    fn lines_are_split_and_trimmed_as_the_official_globber_does() {
+        let dir = TempDir::new();
+        let a = dir.file("a.txt", "");
+        let b = dir.file("b.txt", "");
+
+        // A byte order mark and surrounding whitespace are trimmed, and `\r\n` ends a line
+        let patterns = format!(
+            "\u{feff}{}\r\n\t{}\r\n",
+            dir.pattern("a.txt"),
+            dir.pattern("b.txt")
+        );
+        assert_eq!(glob(&patterns), [a.clone(), b.clone()]);
+
+        // A lone `\r` ends a line only on Windows
+        let patterns = format!("{}\r{}", dir.pattern("a.txt"), dir.pattern("b.txt"));
+        let expected = if cfg!(windows) { vec![a, b] } else { vec![] };
+        assert_eq!(glob(&patterns), expected);
     }
 }

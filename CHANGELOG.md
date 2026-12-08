@@ -2,10 +2,21 @@
 
 ## Unreleased
 
-- **`action-glob` ports `@actions/glob`**: `action_glob::Globber` finds the paths that match
-  multi-line patterns with `*`, `?`, `[...]` and `**`, `!` negation, `#` comments and `~`, either
-  all at once with `glob` or one at a time with `walk`.
-  `action_glob::hash_files` computes the hash of the `hashFiles()` expression of a workflow.
+- **`action-glob` ports `@actions/glob` 0.7.0**: `action_glob::Globber` finds the paths that
+  match multi-line patterns with `*`, `?`, `[...]` and `**`, `!` negation, `#` comments and `~`,
+  either all at once with `glob` or one at a time with `walk`.
+  It does not support POSIX classes such as `[[:alpha:]]`, matches `?` against a Unicode scalar
+  value instead of a UTF-16 code unit, reads `~` only from the environment it is given, and
+  differs on Windows for a few case mappings and for UNC roots.
+- **`action_glob::hash_files` computes the hash of the `hashFiles()` expression of runner
+  v2.338.2**, which cache keys depend on.
+  To reproduce the runner, turn off following symbolic links and run with the workspace as the
+  working directory.
+  The hash differs from the runner's when a pattern has a reversed range such as `[z-a]`, which
+  the runner reads as literal text, or `[!]` or `[^]`, which the runner reads as any character.
+  It also differs when `GITHUB_WORKSPACE` is not the working directory, when a matched path
+  leaves the workspace through `..`, which the runner still hashes, and wherever the globber
+  differs from `@actions/glob`.
 - **Breaking: the placeholder `add` function of `action-glob` is removed.**
 - **`action_model::Manifest` models an action's metadata file**, `action.yml` or `action.yaml`,
   parsed from a string with `str::parse` or from a file with `Manifest::from_path`.

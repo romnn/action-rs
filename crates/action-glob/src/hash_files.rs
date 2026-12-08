@@ -6,7 +6,7 @@ use action_core::{env, utils::not_empty};
 use sha2::{Digest as _, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Why the files cannot be hashed.
 #[derive(Debug, thiserror::Error)]
@@ -48,10 +48,10 @@ impl Default for HashFilesOptions {
 }
 
 impl HashFilesOptions {
-    /// Sets whether to follow symbolic links, on by default.
+    /// Sets whether to follow symbolic links, on by default as in `@actions/glob`.
     ///
     /// The `hashFiles()` expression of the runner turns it off unless its first argument is
-    /// `--follow-symbolic-links`.
+    /// `--follow-symbolic-links`, so turn it off to reproduce the runner.
     #[must_use]
     pub fn follow_symbolic_links(mut self, follow: bool) -> Self {
         self.follow_symbolic_links = follow;
@@ -60,7 +60,8 @@ impl HashFilesOptions {
 
     /// Sets the workspace, the directory the hashed files must be below.
     ///
-    /// By default it is `GITHUB_WORKSPACE`, or the working directory where that is unset.
+    /// Without it, or when it is empty, the workspace is `GITHUB_WORKSPACE`, or the working
+    /// directory where that is unset or empty.
     #[must_use]
     pub fn workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
         self.workspace = Some(workspace.into());
@@ -71,15 +72,29 @@ impl HashFilesOptions {
 /// Returns the SHA-256 hash of the files that match `patterns`, in lowercase hex, or `None` when no
 /// file matches.
 ///
-/// The hash is the one `hashFiles` of `@actions/glob` and the `hashFiles()` expression of the runner
-/// compute: the SHA-256 of the SHA-256 digests of the matching files, concatenated in the order of
-/// [`Globber::walk`].
+/// The hash is the one the `hashFiles()` expression of runner v2.338.2 computes: the SHA-256 of
+/// the SHA-256 digests of the matching files, concatenated in the order of [`Globber::walk`].
 /// Only files below the workspace count; directories and paths outside it are skipped.
+/// The [crate documentation](crate) lists the cases where the hash differs from the runner's.
 ///
 /// The patterns are those of [`Globber`], and `env` gives the home directory for `~` and the
 /// `GITHUB_WORKSPACE` default of the workspace.
 /// Files are read with blocking calls; in async code, call this in `tokio::task::spawn_blocking`
 /// or a similar thread.
+///
+/// Whether a path is below the workspace is decided from the path the walk matched, after
+/// resolving `.` and `..` in it, not from where symbolic links lead.
+/// A matching link to a file is hashed as its target, even when the target is outside the
+/// workspace, as the runner does.
+///
+/// # Reproducing the runner
+///
+/// The runner evaluates `hashFiles()` in a process whose working directory is the workspace,
+/// so relative patterns are rooted there, and it does not follow symbolic links by default.
+/// To get its hash, call this from a process whose working directory is the workspace, as an
+/// action's is unless the workflow changes it, and turn off
+/// [`HashFilesOptions::follow_symbolic_links`] unless the expression passes
+/// `--follow-symbolic-links`.
 ///
 /// # Errors
 ///
@@ -93,8 +108,9 @@ impl HashFilesOptions {
 /// use action_core::env::OsEnv;
 /// use action_glob::{HashFilesOptions, hash_files};
 ///
-/// // Hash the lock files of a Rust workspace for a cache key, as `hashFiles('**/Cargo.lock')`.
-/// let hash = hash_files("**/Cargo.lock", HashFilesOptions::default(), &OsEnv)?;
+/// // `${{ hashFiles('**/Cargo.lock') }}`, evaluated as the runner does.
+/// let options = HashFilesOptions::default().follow_symbolic_links(false);
+/// let hash = hash_files("**/Cargo.lock", options, &OsEnv)?;
 /// let key = format!("cargo-{}", hash.unwrap_or_default());
 /// # Ok::<_, action_glob::HashFilesError>(())
 /// ```
@@ -109,19 +125,22 @@ pub fn hash_files(
     } = options;
     let glob_options = GlobOptions::default().follow_symbolic_links(follow_symbolic_links);
     let globber = Globber::new(patterns, glob_options, env)?;
-    let workspace = match workspace {
+    let workspace = match workspace.filter(|workspace| !workspace.as_os_str().is_empty()) {
         Some(workspace) => workspace,
         None => match env.get("GITHUB_WORKSPACE").and_then(not_empty) {
             Some(workspace) => PathBuf::from(workspace),
             None => std::env::current_dir().map_err(HashFilesError::WorkingDirectory)?,
         },
     };
+    let workspace = resolve_dots(&workspace);
 
     let mut hash = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
     let mut matched = false;
     for path in globber.walk() {
         let path = path?;
-        if path == workspace || !path.starts_with(&workspace) {
+        let resolved = resolve_dots(&path);
+        if resolved == workspace || !resolved.starts_with(&workspace) {
             continue;
         }
         let read_error = |source| HashFilesError::Read {
@@ -131,9 +150,12 @@ pub fn hash_files(
         if fs::metadata(&path).map_err(read_error)?.is_dir() {
             continue;
         }
-        let file_hash = hash_file(&path).map_err(read_error)?;
+        let file_hash = hash_file(&path, &mut buffer).map_err(read_error)?;
         hash.update(file_hash);
         matched = true;
+    }
+    if !matched {
+        return Ok(None);
     }
 
     let hex = hash
@@ -142,15 +164,15 @@ pub fn hash_files(
         .flat_map(|byte| [byte >> 4, byte & 0xf])
         .filter_map(|nibble| char::from_digit(u32::from(nibble), 16))
         .collect();
-    Ok(matched.then_some(hex))
+    Ok(Some(hex))
 }
 
-fn hash_file(path: &Path) -> io::Result<impl AsRef<[u8]>> {
+/// Returns the SHA-256 digest of a file, read through `buffer`.
+fn hash_file(path: &Path, buffer: &mut [u8]) -> io::Result<impl AsRef<[u8]>> {
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
-    let mut buffer = vec![0; 64 * 1024];
     loop {
-        let read = match file.read(&mut buffer) {
+        let read = match file.read(buffer) {
             Ok(0) => break,
             Ok(read) => read,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -159,6 +181,22 @@ fn hash_file(path: &Path) -> io::Result<impl AsRef<[u8]>> {
         hash.update(buffer.get(..read).unwrap_or_default());
     }
     Ok(hash.finalize())
+}
+
+/// Resolves `.` and `..` components without touching the file system, so a path such as
+/// `/ws/../outside` is not taken for one below `/ws`.
+fn resolve_dots(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            component => resolved.push(component),
+        }
+    }
+    resolved
 }
 
 #[cfg(test)]
@@ -178,7 +216,8 @@ mod tests {
     /// print(hashlib.sha256(digests).hexdigest())
     /// ```
     ///
-    /// `hashFiles` of `@actions/glob` 0.7.0 gives the same hash for the same tree.
+    /// `hashFiles` of `@actions/glob` 0.7.0 and the `hashFiles()` script of runner v2.338.2 give
+    /// the same hash for the same tree.
     const EXPECTED_HASH: &str = "d15c0f2c3aa2682b30ad7e0447fd94c906e3d8491700f017259e67f5f90e3e6e";
 
     /// Builds a workspace `ws` with three text files, a log file and a directory named like a text
@@ -246,22 +285,81 @@ mod tests {
         assert_eq!(nothing, None);
     }
 
+    /// A link to a file is hashed as its target.
+    ///
+    /// The hash is that of `ws/a.txt` alone, computed with Python as
+    /// `hashlib.sha256(hashlib.sha256(b"alpha\n").digest()).hexdigest()`.
     #[test]
     fn symbolic_links_are_hashed_as_their_targets() {
+        const ALPHA_HASH: &str = "4bb706b95c7ea23f44bc5d035ad8841af479871295d2ae0c685d07174705c880";
         let dir = workspace_tree();
         let link = dir.join("ws/link.txt");
         if !symlink(&dir.join("ws/a.txt"), &link) {
             return;
         }
         let options = HashFilesOptions::default().workspace(dir.join("ws"));
-        let with_link = hash_files(
-            &dir.pattern("ws/link.txt"),
-            options.clone(),
-            &EnvMap::default(),
-        )
-        .expect("hash files");
-        let with_target =
-            hash_files(&dir.pattern("ws/a.txt"), options, &EnvMap::default()).expect("hash files");
-        assert_eq!(with_link, with_target);
+        let hash = hash_files(&dir.pattern("ws/link.txt"), options, &EnvMap::default())
+            .expect("hash files");
+        assert_eq!(hash.as_deref(), Some(ALPHA_HASH));
+    }
+
+    /// Files are hashed in the order of the search paths, which the hash depends on.
+    ///
+    /// The expected hashes come from the `hashFiles()` script of runner v2.338.2
+    /// (`src/Misc/layoutbin/hashFiles/index.js`), run with Node.js in the workspace of the same
+    /// tree, with the same absolute patterns in the `patterns` environment variable.
+    #[test]
+    fn files_are_hashed_in_search_path_order() {
+        let dir = TempDir::new();
+        dir.file("ws/a/y.txt", "yankee\n");
+        dir.file("ws/b/z.txt", "zulu\n");
+        dir.file("ws/c/x.txt", "xray\n");
+        let options = HashFilesOptions::default()
+            .follow_symbolic_links(false)
+            .workspace(dir.join("ws"));
+        let three_roots = [
+            dir.pattern("ws/c/**"),
+            dir.pattern("ws/a/*"),
+            dir.pattern("ws/[b]/*"),
+        ]
+        .join("\n");
+
+        // Three disjoint search paths, walked in the order of the patterns: `c`, `a`, then `b`
+        let hash =
+            hash_files(&three_roots, options.clone(), &EnvMap::default()).expect("hash files");
+        assert_eq!(
+            hash.as_deref(),
+            Some("97da58083e62c73badedcebe9bec961888068763d419d22dfcd3ef17d336ccf8")
+        );
+
+        // `[z-ab]` is a glob to the search-path parser, so the search path is `ws`, which holds
+        // the others, and the walk visits `a`, `b`, then `c`
+        let one_root = format!("{three_roots}\n{}", dir.pattern("ws/[z-ab]/*"));
+        let hash = hash_files(&one_root, options, &EnvMap::default()).expect("hash files");
+        assert_eq!(
+            hash.as_deref(),
+            Some("6093f668fed2d5cdf10644324ed463e9cd1bd1cc99bc1fc31086ec0e615a78df")
+        );
+    }
+
+    #[test]
+    fn empty_workspace_falls_back_to_github_workspace() {
+        let dir = workspace_tree();
+        let env = EnvMap::from_iter([("GITHUB_WORKSPACE", dir.join("ws").as_os_str())]);
+        let options = HashFilesOptions::default().workspace("");
+        let hash = hash_files(&dir.pattern("**/*.txt"), options, &env).expect("hash files");
+        assert_eq!(hash.as_deref(), Some(EXPECTED_HASH));
+    }
+
+    /// A path through `..` that leaves the workspace is outside it, though its text starts with
+    /// the workspace.
+    #[test]
+    fn dot_dot_does_not_escape_the_workspace() {
+        let dir = workspace_tree();
+        let home = dir.join("ws").join("..");
+        let env = EnvMap::from_iter([(crate::platform::HOME_VARIABLE, home.as_os_str())]);
+        let options = HashFilesOptions::default().workspace(dir.join("ws"));
+        let hash = hash_files("~/outside.txt", options, &env).expect("hash files");
+        assert_eq!(hash, None);
     }
 }

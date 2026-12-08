@@ -4,7 +4,7 @@
 //! A segment is a literal name, a glob for one name, or `**`, which matches any number of names.
 
 use crate::platform::{self, IGNORE_CASE, SEPARATOR};
-use action_core::{env, utils::not_empty};
+use action_core::{env, input::trim, utils::not_empty};
 use std::path::PathBuf;
 
 /// Why a pattern cannot be parsed.
@@ -65,15 +65,6 @@ pub(crate) struct MatchKind {
 }
 
 impl MatchKind {
-    const DIRECTORY: Self = Self {
-        directory: true,
-        file: false,
-    };
-    const ALL: Self = Self {
-        directory: true,
-        file: true,
-    };
-
     pub(crate) fn any(self) -> bool {
         self.directory || self.file
     }
@@ -116,13 +107,15 @@ impl<'a> ItemPath<'a> {
 pub(crate) struct Pattern {
     /// Whether matches are removed from the result instead of added.
     pub(crate) negate: bool,
+    /// The directory to search, as the search-path parser of `@actions/glob` infers it.
+    pub(crate) search_path: PathBuf,
     root: String,
     segments: Vec<Segment>,
     /// Whether the pattern ends with a separator, so it matches only directories.
     trailing_separator: bool,
-    /// Whether the pattern is the `/**` added for implicit descendants, which matches only
-    /// below the directory, not the directory itself.
-    implicit: bool,
+    /// Whether the pattern also matches everything below what it matches, as the `/**` pattern
+    /// the official globber adds for implicit descendants does.
+    descendants: bool,
 }
 
 impl Pattern {
@@ -130,13 +123,19 @@ impl Pattern {
     ///
     /// A relative pattern is rooted at the working directory, and a leading `~` at the home
     /// directory `env` names.
-    pub(crate) fn parse(line: &str, env: &impl env::Read) -> Result<Self, PatternError> {
-        let line = line.trim();
+    /// With `implicit_descendants`, a pattern that does not end with `**` also matches the
+    /// descendants of what it matches.
+    pub(crate) fn parse(
+        line: &str,
+        implicit_descendants: bool,
+        env: &impl env::Read,
+    ) -> Result<Self, PatternError> {
+        let line = trim(line);
         let mut text = line;
         let mut negate = false;
         while let Some(rest) = text.strip_prefix('!') {
             negate = !negate;
-            text = rest.trim();
+            text = trim(rest);
         }
         if text.is_empty() {
             return Err(PatternError::Empty {
@@ -159,72 +158,61 @@ impl Pattern {
                 directory: PathBuf::from(directory),
             });
         };
-        let mut segments: Vec<Segment> = directory_rest
+        let mut search_path = PathBuf::from(root);
+        let mut segments = Vec::new();
+        for name in directory_rest
             .split(SEPARATOR)
             .filter(|name| !name.is_empty())
-            .map(|name| Segment::Literal(name.to_owned()))
-            .collect();
+        {
+            search_path.push(name);
+            segments.push(Segment::Literal(name.to_owned()));
+        }
 
         // Segments of the pattern below that directory
+        let mut in_search_path = true;
         for text in rest.split(SEPARATOR).filter(|text| !text.is_empty()) {
-            let segment = Segment::parse(text);
-            if matches!(&segment, Segment::Literal(name) if name == "." || name == "..") {
+            let literal = search_path_literal(text);
+            if matches!(literal.as_deref(), Some("." | "..")) {
                 return Err(PatternError::RelativePathing {
                     pattern: line.to_owned(),
                 });
             }
-            segments.push(segment);
+            match literal {
+                Some(name) if in_search_path => search_path.push(name),
+                _ => in_search_path = false,
+            }
+            let segment = Segment::parse(text);
+            // Adjacent `**` match what one does, as minimatch collapses them
+            if !(segment == Segment::Globstar && segments.last() == Some(&Segment::Globstar)) {
+                segments.push(segment);
+            }
         }
 
+        let ends_in_globstar = segments.last() == Some(&Segment::Globstar);
         Ok(Self {
             negate,
+            search_path,
             root: root.to_owned(),
             segments,
             trailing_separator,
-            implicit: false,
+            descendants: implicit_descendants && (trailing_separator || !ends_in_globstar),
         })
-    }
-
-    /// Returns the pattern for the descendants of what this pattern matches, unless it already
-    /// ends with `**`.
-    pub(crate) fn implicit_descendants(&self) -> Option<Self> {
-        let ends_in_globstar = matches!(self.segments.last(), Some(Segment::Globstar));
-        (self.trailing_separator || !ends_in_globstar).then(|| {
-            let mut segments = self.segments.clone();
-            segments.push(Segment::Globstar);
-            Self {
-                negate: self.negate,
-                root: self.root.clone(),
-                segments,
-                trailing_separator: false,
-                implicit: true,
-            }
-        })
-    }
-
-    /// Returns the directory to search: the root and the literal segments before the first glob.
-    pub(crate) fn search_path(&self) -> PathBuf {
-        let mut path = PathBuf::from(&self.root);
-        for segment in &self.segments {
-            let Segment::Literal(name) = segment else {
-                break;
-            };
-            path.push(name);
-        }
-        path
     }
 
     /// Returns the kinds of item `item` matches this pattern as.
     pub(crate) fn matches(&self, item: &ItemPath<'_>) -> MatchKind {
-        // A trailing `**` matches the directory before it too, as minimatch does once the
-        // official globber appends a separator to the path, but not in an implicit pattern.
-        let trailing_globstar_minimum = usize::from(self.implicit);
-        let matched = eq_text(&self.root, item.root)
-            && match_segments(&self.segments, &item.names, trailing_globstar_minimum);
-        match (matched, self.trailing_separator) {
-            (false, _) => MatchKind::default(),
-            (true, true) => MatchKind::DIRECTORY,
-            (true, false) => MatchKind::ALL,
+        if !eq_text(&self.root, item.root) {
+            return MatchKind::default();
+        }
+        let direct = match_names(&self.segments, &item.names, false);
+        let descendant = self.descendants
+            && item
+                .names
+                .split_last()
+                .is_some_and(|(_, parent)| match_names(&self.segments, parent, true));
+        MatchKind {
+            directory: direct || descendant,
+            file: direct && !self.trailing_separator || descendant,
         }
     }
 
@@ -240,7 +228,7 @@ impl Pattern {
                 _ => {}
             }
         }
-        item.names.len() <= self.segments.len()
+        item.names.len() <= self.segments.len() || self.descendants
     }
 }
 
@@ -250,7 +238,7 @@ fn anchor<'a>(
     line: &str,
     env: &impl env::Read,
 ) -> Result<Anchored<'a>, PatternError> {
-    // Home directory
+    // Home directory, only from the environment, where Node.js also asks the account database
     if let Some(rest) = strip_leading_segment(text, "~") {
         let home = env
             .get(platform::HOME_VARIABLE)
@@ -313,27 +301,114 @@ fn working_directory() -> Result<String, PatternError> {
     Ok(directory.to_string_lossy().into_owned())
 }
 
-/// Returns whether `segments` match all of `names`.
+/// Returns the name a pattern segment stands for, as the search-path parser of `@actions/glob`
+/// (`Pattern.getLiteral`) reads it, or `None` when the segment has a glob.
 ///
-/// A `**` matches any number of names, but a trailing one at least `trailing_globstar_minimum`.
-fn match_segments(segments: &[Segment], names: &[&str], trailing_globstar_minimum: usize) -> bool {
-    let Some((segment, segments_rest)) = segments.split_first() else {
-        return names.is_empty();
-    };
-    if let Segment::Globstar = segment {
-        if segments_rest.is_empty() {
-            return names.len() >= trailing_globstar_minimum;
+/// It differs from minimatch, which matches the names: it reads `[]x]` as the literal `[]x]`
+/// and `[!]` as `!`, and does not drop reversed ranges, so `[z-al]` is a glob.
+/// The walk starts at the directory this parser infers, so the order of the matches, and with it
+/// the hash of `hash_files`, follows the official globber.
+fn search_path_literal(segment: &str) -> Option<String> {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut literal = String::new();
+    let mut index = 0;
+    while let Some(&c) = chars.get(index) {
+        // Escape, which is not a separator outside Windows
+        if c == '\\'
+            && let Some(&escaped) = chars.get(index + 1)
+        {
+            literal.push(escaped);
+            index += 2;
+            continue;
         }
-        return (0..=names.len()).any(|skipped| {
-            names.get(skipped..).is_some_and(|names_rest| {
-                match_segments(segments_rest, names_rest, trailing_globstar_minimum)
-            })
-        });
+        if c == '*' || c == '?' {
+            return None;
+        }
+
+        // A bracket expression of one character, such as `[*]`, is that character
+        if c == '[' && index + 1 < chars.len() {
+            let mut set = String::new();
+            let mut closed = None;
+            let mut set_index = index + 1;
+            while let Some(&c) = chars.get(set_index) {
+                if c == '\\'
+                    && let Some(&escaped) = chars.get(set_index + 1)
+                {
+                    set.push(escaped);
+                    set_index += 2;
+                    continue;
+                }
+                if c == ']' {
+                    closed = Some(set_index);
+                    break;
+                }
+                set.push(c);
+                set_index += 1;
+            }
+            if let Some(closed) = closed {
+                // JavaScript counts UTF-16 code units
+                if set.encode_utf16().count() > 1 {
+                    return None;
+                }
+                if !set.is_empty() {
+                    literal.push_str(&set);
+                    index = closed + 1;
+                    continue;
+                }
+            }
+        }
+
+        literal.push(c);
+        index += 1;
     }
-    let Some((name, names_rest)) = names.split_first() else {
-        return false;
-    };
-    segment.matches(name) && match_segments(segments_rest, names_rest, trailing_globstar_minimum)
+    Some(literal)
+}
+
+/// Returns whether `segments` match all of `names`, or with `open_end` a prefix of them.
+///
+/// Each `**` matches any number of names.
+/// The match is iterative and backtracks only to the latest `**`, which suffices because every
+/// other segment matches exactly one name, so it takes at most `segments.len() * names.len()`
+/// steps.
+fn match_names(segments: &[Segment], names: &[&str], open_end: bool) -> bool {
+    struct Backtrack {
+        segment_index: usize,
+        name_index: usize,
+    }
+
+    let mut segment_index = 0;
+    let mut name_index = 0;
+    let mut backtrack: Option<Backtrack> = None;
+    loop {
+        match (segments.get(segment_index), names.get(name_index)) {
+            (Some(Segment::Globstar), _) => {
+                segment_index += 1;
+                backtrack = Some(Backtrack {
+                    segment_index,
+                    name_index,
+                });
+                continue;
+            }
+            (Some(segment), Some(name)) if segment.matches(name) => {
+                segment_index += 1;
+                name_index += 1;
+                continue;
+            }
+            (None, None) => return true,
+            (None, Some(_)) if open_end => return true,
+            _ => {}
+        }
+
+        // Let the latest `**` take one more name
+        match backtrack.as_mut() {
+            Some(backtrack) if backtrack.name_index < names.len() => {
+                backtrack.name_index += 1;
+                segment_index = backtrack.segment_index;
+                name_index = backtrack.name_index;
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// One path component of a pattern.
@@ -589,11 +664,6 @@ fn eq_text(left: &str, right: &str) -> bool {
     left.chars().map(fold).eq(right.chars().map(fold))
 }
 
-/// Folds the case of `text` where the platform ignores case, to compare it.
-pub(crate) fn fold_case(text: &str) -> String {
-    text.chars().map(fold).collect()
-}
-
 /// Folds the case of `c` where the platform ignores case, as a JavaScript regular expression with
 /// the `i` flag does: to its upper case, unless that is several characters, or ASCII for a
 /// non-ASCII character.
@@ -627,8 +697,26 @@ mod tests {
     /// The root of the absolute paths in these tests.
     const ROOT: &str = if cfg!(windows) { r"C:\" } else { "/" };
 
+    const DIRECTORY: MatchKind = MatchKind {
+        directory: true,
+        file: false,
+    };
+    const ALL: MatchKind = MatchKind {
+        directory: true,
+        file: true,
+    };
+
+    fn parse_with(pattern: &str, implicit_descendants: bool) -> Pattern {
+        Pattern::parse(
+            &format!("{ROOT}{pattern}"),
+            implicit_descendants,
+            &EnvMap::default(),
+        )
+        .expect("valid pattern")
+    }
+
     fn parse(pattern: &str) -> Pattern {
-        Pattern::parse(&format!("{ROOT}{pattern}"), &EnvMap::default()).expect("valid pattern")
+        parse_with(pattern, false)
     }
 
     fn kind(pattern: &Pattern, path: &str) -> MatchKind {
@@ -646,7 +734,7 @@ mod tests {
     }
 
     fn search_path(pattern: &str) -> PathBuf {
-        parse(pattern).search_path()
+        parse(pattern).search_path
     }
 
     fn absolute(path: &str) -> PathBuf {
@@ -704,6 +792,7 @@ mod tests {
         assert!(matches("a/**/c", "a/b/c"));
         assert!(matches("a/**/c", "a/b/b/c"));
         assert!(!matches("a/**/c", "a/b/d"));
+        assert!(matches("a/**/b/**/c", "a/x/b/y/b/c"));
 
         // At the end, the directory before it and everything below
         assert!(matches("a/**", "a"));
@@ -715,23 +804,42 @@ mod tests {
     }
 
     #[test]
-    fn implicit_descendants_match_only_below_the_directory() {
-        let implicit = parse("a")
-            .implicit_descendants()
-            .expect("a literal pattern has implicit descendants");
-        assert!(!kind(&implicit, "a").any());
-        assert!(kind(&implicit, "a/b").any());
-        assert!(kind(&implicit, "a/b/c").any());
+    fn adjacent_globstars_collapse_into_one() {
+        assert_eq!(parse("a/**/**/**/b"), parse("a/**/b"));
+    }
 
-        // A pattern ending with `**` already matches its descendants
-        assert_eq!(parse("a/**").implicit_descendants(), None);
-        assert!(parse("a/**/").implicit_descendants().is_some());
+    /// Matching a pattern with many `**` against a deep path that misses its last name finishes
+    /// at once, where retrying every partition of the path between the `**` would not finish.
+    #[test]
+    fn globstar_matching_is_bounded() {
+        let pattern = ["x"; 40].join("/**/") + "/missing";
+        let path = ["x"; 200].join("/");
+        assert!(!matches(&pattern, &path));
+        assert!(partial_match(&pattern, &path));
+    }
+
+    #[test]
+    fn implicit_descendants_match_below_the_directory() {
+        let pattern = parse_with("a", true);
+        assert_eq!(kind(&pattern, "a"), ALL);
+        assert_eq!(kind(&pattern, "a/b/c"), ALL);
+        assert!(partial_match("a", "a") && !partial_match("a", "a/b"));
+
+        // Without them, only the directory itself
+        let pattern = parse("a");
+        assert_eq!(kind(&pattern, "a"), ALL);
+        assert_eq!(kind(&pattern, "a/b"), MatchKind::default());
+
+        // A trailing separator limits only the direct match to directories
+        let pattern = parse_with("a/", true);
+        assert_eq!(kind(&pattern, "a"), DIRECTORY);
+        assert_eq!(kind(&pattern, "a/b"), ALL);
     }
 
     #[test]
     fn trailing_separator_matches_only_directories() {
-        assert_eq!(kind(&parse("a/"), "a"), MatchKind::DIRECTORY);
-        assert_eq!(kind(&parse("a"), "a"), MatchKind::ALL);
+        assert_eq!(kind(&parse("a/"), "a"), DIRECTORY);
+        assert_eq!(kind(&parse("a"), "a"), ALL);
     }
 
     #[test]
@@ -771,17 +879,33 @@ mod tests {
         assert_eq!(search_path("a/**/b"), absolute("a"));
         assert_eq!(search_path("a/b/c"), absolute("a/b/c"));
         assert_eq!(search_path("a/b/"), absolute("a/b"));
+        assert_eq!(search_path("*"), absolute(""));
 
         // A bracket of one character is literal
         assert_eq!(search_path("a/[b]/c?"), absolute("a/b"));
-        assert_eq!(search_path("*"), absolute(""));
+    }
+
+    /// The search path follows the parser of `@actions/glob`, which reads some bracket
+    /// expressions differently from the matcher.
+    #[test]
+    fn search_path_reads_brackets_as_the_official_globber_does() {
+        // Literal where the matcher sees a class
+        assert_eq!(search_path("a/[]x]/b"), absolute("a/[]x]/b"));
+        assert_eq!(search_path("a/[!]/b"), absolute("a/!/b"));
+
+        // A glob where the matcher drops the reversed range and keeps one character
+        assert_eq!(search_path("a/[z-al]/b"), absolute("a"));
+        assert!(matches("a/[z-al]/b", "a/l/b"));
+
+        // One character that JavaScript counts as two code units
+        assert_eq!(search_path("a/[\u{1f600}]/b"), absolute("a"));
     }
 
     #[test]
     fn negation_is_toggled_by_each_leading_exclamation_mark() {
         let env = EnvMap::default();
         let negated = |pattern: &str| {
-            Pattern::parse(&format!("{pattern}{ROOT}a"), &env)
+            Pattern::parse(&format!("{pattern}{ROOT}a"), false, &env)
                 .expect("valid pattern")
                 .negate
         };
@@ -793,9 +917,16 @@ mod tests {
     }
 
     #[test]
+    fn patterns_are_trimmed_as_javascript_trims() {
+        let env = EnvMap::default();
+        let pattern = Pattern::parse(&format!("\u{feff} {ROOT}a\t"), false, &env);
+        assert_eq!(pattern.expect("valid pattern").search_path, absolute("a"));
+    }
+
+    #[test]
     fn invalid_patterns_are_rejected() {
         let env = EnvMap::default();
-        let parse = |pattern: &str| Pattern::parse(pattern, &env);
+        let parse = |pattern: &str| Pattern::parse(pattern, false, &env);
         assert!(matches!(parse("!"), Err(PatternError::Empty { .. })));
         assert!(matches!(
             parse("a/../b"),
@@ -803,6 +934,10 @@ mod tests {
         ));
         assert!(matches!(
             parse("a/./b"),
+            Err(PatternError::RelativePathing { .. })
+        ));
+        assert!(matches!(
+            parse("a/[.]/b"),
             Err(PatternError::RelativePathing { .. })
         ));
         assert!(matches!(
@@ -815,23 +950,29 @@ mod tests {
     fn tilde_is_the_home_directory_from_the_environment() {
         let home = absolute("home/user");
         let env = EnvMap::from_iter([(platform::HOME_VARIABLE, home.as_os_str())]);
-        let pattern = Pattern::parse("~/projects/*", &env).expect("valid pattern");
-        assert_eq!(pattern.search_path(), home.join("projects"));
-        let pattern = Pattern::parse("~", &env).expect("valid pattern");
-        assert_eq!(pattern.search_path(), home);
+        let search_path = |pattern: &str, env: &EnvMap| {
+            Pattern::parse(pattern, false, env).map(|pattern| pattern.search_path)
+        };
+        assert_eq!(
+            search_path("~/projects/*", &env).expect("valid pattern"),
+            home.join("projects")
+        );
+        assert_eq!(search_path("~", &env).expect("valid pattern"), home);
 
         // Only a whole leading segment
-        let pattern = Pattern::parse(&format!("{ROOT}a/~"), &env).expect("valid pattern");
-        assert_eq!(pattern.search_path(), absolute("a/~"));
+        assert_eq!(
+            search_path(&format!("{ROOT}a/~"), &env).expect("valid pattern"),
+            absolute("a/~")
+        );
 
-        // Without a home directory
+        // Without a home directory in the environment, even where the account database has one
         assert!(matches!(
-            Pattern::parse("~/projects", &EnvMap::default()),
+            search_path("~/projects", &EnvMap::default()),
             Err(PatternError::HomeUnset { .. })
         ));
         let env = EnvMap::from_iter([(platform::HOME_VARIABLE, "relative")]);
         assert!(matches!(
-            Pattern::parse("~/projects", &env),
+            search_path("~/projects", &env),
             Err(PatternError::NotAbsolute { .. })
         ));
     }
@@ -841,9 +982,9 @@ mod tests {
         let cwd = std::env::current_dir().expect("working directory");
         let env = EnvMap::default();
         let search_path = |pattern: &str| {
-            Pattern::parse(pattern, &env)
+            Pattern::parse(pattern, false, &env)
                 .expect("valid pattern")
-                .search_path()
+                .search_path
         };
         assert_eq!(search_path("src/*.rs"), cwd.join("src"));
         assert_eq!(search_path("./src/*.rs"), cwd.join("src"));
