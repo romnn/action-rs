@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Breaking: workflow commands escape their message**, so a message with a newline or `%`
+  reaches the runner intact.
+  Pass raw values, also to `set_secret`: a message escaped with `utils::escape_data` beforehand
+  is now escaped twice.
+- **Properties with empty values no longer leave stray commas** in workflow commands.
 - **The `Action` derive reports a missing or malformed `#[action]` attribute, or an unreadable
   manifest, as a compile error** pointing at the attribute or the type, instead of panicking in
   the compiler.
