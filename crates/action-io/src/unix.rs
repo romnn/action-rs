@@ -751,7 +751,8 @@ mod tests {
         // The target runs through a regular file, so the link dangles with `ENOTDIR`.
         symlink("plain/child", source.join("link")).expect("create link");
 
-        // The second copy replaces the link the first one created.
+        // Both copies nest into the existing `dest`, so the second replaces the first one's link.
+        std::fs::create_dir(&dest).expect("create destination");
         for _ in 0..2 {
             cp(&source, &dest, RECURSIVE).await.expect("copy the tree");
         }
