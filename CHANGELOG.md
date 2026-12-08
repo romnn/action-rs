@@ -2,10 +2,14 @@
 
 ## Unreleased
 
-- **Breaking: `export_var` and `add_path` no longer change the environment of the current
-  process**, which is undefined behavior while another thread reads it.
-  They only pass the change to later steps, so pass a value on directly, for example with
-  `std::process::Command::env`, and run a tool from an added directory by its full path.
+- **Breaking: `export_var` and `add_path` no longer change the environment they are given**,
+  unlike `exportVariable` and `addPath` of `@actions/core`.
+  Changing the process environment is undefined behavior outside Windows while another thread
+  reads it.
+  They only pass the change to later steps, so the current process, the children it spawns, and an
+  `EnvMap` in tests do not see it.
+  Pass a value on directly, for example with `std::process::Command::env`, and run a tool from an
+  added directory by its full path.
   Both take only an `env::Read`, and `env::OsEnv` no longer implements `env::Write`.
 - **Breaking: file commands write to the file the given environment names.**
   `issue_file_command` takes the environment as its first argument, and

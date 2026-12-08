@@ -305,7 +305,8 @@ pub fn issue_file_command(
 fn append_line(path: impl AsRef<Path>, line: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-    writeln!(file, "{line}")
+    // One write per record, so records appended concurrently cannot interleave.
+    file.write_all(format!("{line}\n").as_bytes())
 }
 
 /// Failure to add a directory to `PATH`.
@@ -329,10 +330,12 @@ pub enum AddPathError {
 /// path.
 ///
 /// # Errors
-/// If the directory contains the path separator, or appending to the file fails.
+/// If [`std::env::join_paths`] rejects the directory, such as one containing `:` on Unix or `"` on
+/// Windows, or appending to the file fails.
 pub fn add_path(env: &impl env::Read, path: impl AsRef<Path>) -> Result<(), AddPathError> {
     let path = path.as_ref();
-    // Rejects a directory that later steps would split into several `PATH` entries.
+    // Rejects a directory that later steps would split into several `PATH` entries, as far as
+    // the platform's `join_paths` detects it.
     std::env::join_paths([path])?;
 
     let path = path.to_string_lossy();
@@ -582,7 +585,11 @@ mod tests {
 
     impl Drop for CommandFile {
         fn drop(&mut self) {
-            std::fs::remove_file(&self.0).expect("remove command file");
+            let removed = std::fs::remove_file(&self.0);
+            // A second panic while a failed test unwinds would abort and hide its message.
+            if !std::thread::panicking() {
+                removed.expect("remove command file");
+            }
         }
     }
 
@@ -594,6 +601,7 @@ mod tests {
 
         // A heredoc record: `NAME<<delimiter`, the value, then the delimiter on its own line.
         let contents = file.contents();
+        assert!(contents.ends_with('\n'), "{contents:?}");
         let mut lines = contents.lines();
         let delimiter = lines
             .next()
@@ -606,10 +614,12 @@ mod tests {
 
     #[test]
     fn add_path_appends_to_the_path_file() {
+        // The runner may already hold entries from earlier steps, which must survive.
         let file = CommandFile::new();
+        std::fs::write(file.path(), "/opt/earlier/bin\n").expect("seed command file");
         let env = EnvMap::from_iter([("GITHUB_PATH", file.path())]);
         super::add_path(&env, "/opt/tool/bin").expect("add path");
-        sim_assert_eq!(file.contents(), "/opt/tool/bin\n");
+        sim_assert_eq!(file.contents(), "/opt/earlier/bin\n/opt/tool/bin\n");
     }
 
     #[cfg(unix)]
