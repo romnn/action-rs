@@ -105,10 +105,8 @@ struct RawRuns {
     post_if: Option<String>,
     steps: Option<Vec<serde_yaml::Mapping>>,
     image: Option<String>,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    env: IndexMap<String, String>,
+    args: Option<Vec<String>>,
+    env: Option<IndexMap<String, String>>,
     entrypoint: Option<String>,
     #[serde(rename = "pre-entrypoint")]
     pre_entrypoint: Option<String>,
@@ -174,8 +172,8 @@ impl TryFrom<RawRuns> for Runs {
             ("post-if", post_if.is_some()),
             ("steps", steps.is_some()),
             ("image", image.is_some()),
-            ("args", !args.is_empty()),
-            ("env", !env.is_empty()),
+            ("args", args.is_some()),
+            ("env", env.is_some()),
             ("entrypoint", entrypoint.is_some()),
             ("pre-entrypoint", pre_entrypoint.is_some()),
             ("post-entrypoint", post_entrypoint.is_some()),
@@ -221,8 +219,8 @@ impl TryFrom<RawRuns> for Runs {
             Using::Docker => {
                 return Ok(Self::Docker(Docker {
                     image: required("image", image)?,
-                    args,
-                    env,
+                    args: args.unwrap_or_default(),
+                    env: env.unwrap_or_default(),
                     entrypoint,
                     pre_entrypoint,
                     post_entrypoint,
@@ -274,6 +272,11 @@ mod tests {
         let error = runs_error("{using: node24, main: index.js, image: Dockerfile}");
         assert!(
             error.contains("`image` is not allowed in `runs` of a JavaScript action"),
+            "{error}"
+        );
+        let error = runs_error("{using: node24, main: index.js, args: []}");
+        assert!(
+            error.contains("`args` is not allowed in `runs` of a JavaScript action"),
             "{error}"
         );
         let error = runs_error("{using: docker, image: Dockerfile, main: index.js}");
