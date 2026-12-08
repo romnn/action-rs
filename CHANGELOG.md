@@ -12,6 +12,15 @@
 - **Breaking: the `Action` derive reads its manifest with `action-model`**, so a manifest without
   `runs`, with an unknown `using`, or with a branding color GitHub does not offer is a compile
   error.
+- **`action_exec::Exec` runs a command line tool**, as `exec` and `getExecOutput` of
+  `@actions/exec` do.
+  It looks the tool up in `PATH`, and in `PATHEXT` on Windows, echoes the command line, forwards
+  or captures the output, passes it to listeners in chunks or whole lines, writes input to stdin,
+  and fails with an `ExecError` carrying the exit status on a non-zero exit code or, when asked,
+  on output to stderr.
+  Like the `delay` option, `Exec::stream_close_timeout` bounds how long output is still read after
+  the tool exits, 10 seconds by default.
+- **Breaking: the placeholder `add` function of `action-exec` is removed.**
 - **`set_output` sets an output of the step**, through the file `GITHUB_OUTPUT` names or the
   legacy `set-output` command.
 - **Breaking: inputs are trimmed of surrounding whitespace**, as `getInput` of `@actions/core`
