@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
   "crates/*",
 ]
@@ -10,7 +10,7 @@ edition = "2024"
 authors = ["romnn <contact@romnn.com>"]
 description = "GitHub actions toolkit"
 license = "MIT"
-homepage = "https://github.com/romnn/action-rs"
+readme = "README.md"
 repository = "https://github.com/romnn/action-rs"
 categories = [
   "development-tools",
@@ -26,17 +26,55 @@ opt-level = 'z'
 
 [workspace.dependencies]
 thiserror = "2"
-tracing = "0"
 parking_lot = "0"
 
 # serialization
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0"
 
-# async runtime
-tokio = { version = "1", features = ["full"] }
-futures = "0"
-
 # testing
-color-eyre = "0"
 similar-asserts = "1"
+
+[workspace.lints.rust]
+warnings = { level = "warn", priority = -1 }
+unsafe_code = "deny"
+unused_must_use = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+unimplemented = "deny"
+todo = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+missing_errors_doc = "warn"
+await_holding_lock = "deny"
+self_named_module_files = "deny" # a module with submodules lives in foo/mod.rs, never foo.rs + foo/
+allow_attributes_without_reason = "deny" # every #[allow] must carry reason = "..."
+
+# Allowed
+map_unwrap_or = "allow"
+assigning_clones = "allow"
+struct_excessive_bools = "allow"
+
+[workspace.metadata.cargo-fc]
+install_missing_targets = true
+dedupe = true
+aggregate_targets = false
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "x86_64-pc-windows-gnu",
+  "aarch64-apple-darwin",
+]
+
+[workspace.metadata.cargo-fc.subcommands.lint]
+# A warning on any target fails the lint run, while builds and tests keep warnings as warnings.
+pedantic = true
+
+[workspace.metadata.cargo-fc.subcommands.udeps]
+maximal_features = true

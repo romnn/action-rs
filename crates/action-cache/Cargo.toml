@@ -1,6 +1,5 @@
 [package]
 name = "action-cache"
-readme = "../../README.md"
 documentation = "https://docs.rs/action-cache"
 keywords = [
   "actions",
@@ -12,11 +11,11 @@ keywords = [
 publish = true
 
 version.workspace = true
+readme.workspace = true
 license.workspace = true
 edition.workspace = true
 authors.workspace = true
 description.workspace = true
-homepage.workspace = true
 repository.workspace = true
 categories.workspace = true
 
@@ -32,3 +31,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 rustc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+
+[lints]
+workspace = true
