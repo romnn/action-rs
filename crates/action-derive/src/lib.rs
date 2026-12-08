@@ -8,6 +8,7 @@ mod manifest;
 use manifest::Manifest;
 use proc_macro2::TokenStream;
 use quote::quote;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 fn resolve_path(path: impl AsRef<Path>) -> PathBuf {
@@ -56,13 +57,13 @@ fn manifest_path(attr: &syn::Attribute) -> syn::Result<syn::LitStr> {
 ///
 /// - a documented `MyActionInput` enum with one variant per input of the manifest;
 /// - an `action_core::Parse` implementation that reads every input from the environment;
-/// - `inputs()`, `name()`, `description()` and `author()` associated functions, where `author()`
-///   returns `None` for a manifest without one;
+/// - an `inputs()` associated function and `NAME`, `DESCRIPTION` and `AUTHOR` associated constants,
+///   where `AUTHOR` is `None` for a manifest without one;
 /// - one associated function per input that parses its value as any `action_core::input::Parse`
 ///   type.
 ///
-/// A missing or malformed attribute, or a manifest that cannot be read or parsed, is a compile
-/// error.
+/// A missing or malformed attribute, a manifest that cannot be read or parsed, and inputs whose
+/// generated names clash with each other or with the items above are compile errors.
 #[proc_macro_derive(Action, attributes(action))]
 pub fn action_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let ast = syn::parse_macro_input!(input as syn::DeriveInput);
@@ -89,6 +90,7 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
     })?;
     let manifest = Manifest::from_action_yml(resolve_path(path.value()))
         .map_err(|err| syn::Error::new_spanned(&path, err))?;
+    check_generated_names(&manifest, &path)?;
 
     let input_enum_variants: Vec<_> = manifest
         .inputs
@@ -164,6 +166,32 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
     })
 }
 
+/// Rejects an input whose generated accessor or enum variant clashes with another generated item.
+fn check_generated_names(manifest: &Manifest, path: &syn::LitStr) -> syn::Result<()> {
+    let mut accessors: HashMap<String, String> = ["inputs", "NAME", "DESCRIPTION", "AUTHOR"]
+        .into_iter()
+        .map(|item| (item.to_string(), format!("the generated `{item}`")))
+        .collect();
+    let mut variants = HashMap::new();
+    // Sorted, so the error names the same pair of inputs on every build.
+    let mut names: Vec<&String> = manifest.inputs.keys().collect();
+    names.sort();
+    for name in names {
+        for (generated, taken) in [
+            (ident::parse_str(name).to_string(), &mut accessors),
+            (ident::str_to_enum_variant(name).to_string(), &mut variants),
+        ] {
+            if let Some(other) = taken.insert(generated.clone(), format!("input `{name}`")) {
+                return Err(syn::Error::new_spanned(
+                    path,
+                    format!("input `{name}` generates `{generated}`, which clashes with {other}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn input_impl_methods(manifest: &Manifest) -> TokenStream {
     let Manifest {
         name,
@@ -222,20 +250,14 @@ fn input_impl_methods(manifest: &Manifest) -> TokenStream {
             inputs.iter().cloned().collect()
         }
 
-        /// Description of this action.
-        pub fn description() -> &'static str {
-            #description
-        }
-
         /// Name of this action.
-        pub fn name() -> &'static str {
-            #name
-        }
+        pub const NAME: &str = #name;
+
+        /// Description of this action.
+        pub const DESCRIPTION: &str = #description;
 
         /// Author of this action, when its manifest names one.
-        pub fn author() -> Option<&'static str> {
-            #author
-        }
+        pub const AUTHOR: Option<&str> = #author;
 
         #derived_methods
     }

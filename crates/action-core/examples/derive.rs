@@ -10,6 +10,14 @@ struct MyAction {}
 fn main() -> color_eyre::Result<()> {
     color_eyre::install()?;
 
+    // Metadata from the manifest
+    println!(
+        "{} by {:?}: {}",
+        MyAction::NAME,
+        MyAction::AUTHOR,
+        MyAction::DESCRIPTION
+    );
+
     // Parse all values into a map
     let inputs: HashMap<MyActionInput, Option<String>> = MyAction::parse();
     println!("{inputs:?}");
