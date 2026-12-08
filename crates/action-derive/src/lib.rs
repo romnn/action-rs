@@ -54,7 +54,7 @@ fn manifest_path(attr: &syn::Attribute) -> syn::Result<syn::LitStr> {
 /// and then to its `src/` directory.
 /// For a struct `MyAction`, the derive generates:
 ///
-/// - a `MyActionInput` enum with one variant per input of the manifest;
+/// - a documented `MyActionInput` enum with one variant per input of the manifest;
 /// - an `action_core::Parse` implementation that reads every input from the environment;
 /// - `inputs()`, `name()`, `description()` and `author()` associated functions;
 /// - one associated function per input that parses its value as any `action_core::input::Parse`
@@ -74,17 +74,18 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
     let struct_name = &ast.ident;
     let (impl_generics, ty_generics, where_clause) = ast.generics.split_for_impl();
 
-    let attr = ast
+    let paths = ast
         .attrs
         .iter()
-        .find(|attr| attr.path().is_ident("action"))
-        .ok_or_else(|| {
-            syn::Error::new_spanned(
-                struct_name,
-                r#"a path to an action manifest (action.yml) file needs to be provided with the #[action = "PATH"] attribute"#,
-            )
-        })?;
-    let path = manifest_path(attr)?;
+        .filter(|attr| attr.path().is_ident("action"))
+        .map(manifest_path)
+        .collect::<syn::Result<Vec<_>>>()?;
+    let path = paths.into_iter().next().ok_or_else(|| {
+        syn::Error::new_spanned(
+            struct_name,
+            r#"a path to an action manifest (action.yml) file needs to be provided with the #[action = "PATH"] attribute"#,
+        )
+    })?;
     let manifest = Manifest::from_action_yml(resolve_path(path.value()))
         .map_err(|err| syn::Error::new_spanned(&path, err))?;
 
@@ -137,10 +138,8 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
 
             fn parse_from<E: ::action_core::env::Read>(env: &E) -> std::collections::HashMap<Self::Input, Option<String>> {
                 Self::inputs().iter().filter_map(|(name, input)| {
-                    let value = match ::action_core::input::ParseInput::parse_input::<String>(env, name) {
-                        Ok(value) => value,
-                        Err(infallible) => match infallible {},
-                    };
+                    let ::core::result::Result::Ok(value) =
+                        ::action_core::input::ParseInput::parse_input::<String>(env, name);
                     let default = input.default.map(|s| s.to_string());
                     match std::str::FromStr::from_str(&name) {
                         Ok(variant) => Some((variant, value.or(default))),
@@ -179,7 +178,11 @@ fn input_impl_methods(manifest: &Manifest) -> TokenStream {
         .keys()
         .map(|name| {
             let fn_name = ident::parse_str(name);
+            let doc = format!(
+                "Parses the `{name}` input as `T`, or returns `Ok(None)` when it is unset or empty."
+            );
             quote! {
+                #[doc = #doc]
                 pub fn #fn_name<T>() -> Result<Option<T>, <T as ::action_core::input::Parse>::Error>
                 where T: ::action_core::input::Parse {
                     let env = ::action_core::env::OsEnv::default();
@@ -229,7 +232,7 @@ fn input_impl_methods(manifest: &Manifest) -> TokenStream {
             #name
         }
 
-        /// Author of this trait.
+        /// Author of this action.
         pub fn author() -> &'static str {
             #author
         }

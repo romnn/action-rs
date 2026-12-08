@@ -33,7 +33,7 @@ serde = { version = "1", features = ["derive"] }
 serde_yaml = "0"
 
 # testing
-color-eyre = "0"
+color-eyre = { version = "0", default-features = false, features = ["track-caller"] }
 similar-asserts = "1"
 
 [workspace.lints.rust]

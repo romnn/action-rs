@@ -18,8 +18,8 @@ pub struct Input<'a> {
 
 /// Returns the environment variable that holds input `name`.
 ///
-/// That is `name` uppercased with an `INPUT_` prefix, which a name already starting with `INPUT_`
-/// does not get twice.
+/// That is `name` with its ASCII letters uppercased and an `INPUT_` prefix, which a name already
+/// starting with exactly `INPUT_` does not get twice.
 #[cfg(not(target_family = "unix"))]
 pub fn env_var_name(name: impl AsRef<OsStr>) -> OsString {
     let name = name.as_ref().to_string_lossy();
@@ -33,8 +33,8 @@ pub fn env_var_name(name: impl AsRef<OsStr>) -> OsString {
 
 /// Returns the environment variable that holds input `name`.
 ///
-/// That is `name` uppercased with an `INPUT_` prefix, which a name already starting with `INPUT_`
-/// does not get twice.
+/// That is `name` with its ASCII letters uppercased and an `INPUT_` prefix, which a name already
+/// starting with exactly `INPUT_` does not get twice.
 #[cfg(target_family = "unix")]
 pub fn env_var_name(name: impl AsRef<OsStr>) -> OsString {
     use std::os::unix::ffi::OsStrExt;
@@ -133,7 +133,7 @@ where
     }
 }
 
-/// Reads raw input values from an environment.
+/// Reads input values from an environment, treating an empty value as unset.
 pub trait GetInput {
     /// Gets the raw value of an input.
     fn get_input(&self, name: impl AsRef<OsStr>) -> Option<OsString>;

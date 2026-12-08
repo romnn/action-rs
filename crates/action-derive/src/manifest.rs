@@ -51,11 +51,11 @@ pub struct Manifest {
 impl Manifest {
     pub fn from_action_yml(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
-        let file = std::fs::File::open(path).map_err(|source| Error::Read {
+        let manifest = std::fs::read(path).map_err(|source| Error::Read {
             path: path.to_path_buf(),
             source,
         })?;
-        serde_yaml::from_reader(std::io::BufReader::new(file)).map_err(|source| Error::Parse {
+        serde_yaml::from_slice(&manifest).map_err(|source| Error::Parse {
             path: path.to_path_buf(),
             source,
         })

@@ -1,6 +1,6 @@
 //! Toolkit for writing GitHub Actions in Rust: inputs, logging, annotations and workflow commands.
 //!
-//! It mirrors the `@actions/core` package of the JavaScript toolkit.
+//! It follows the `@actions/core` package of the JavaScript toolkit, without covering all of it.
 //! Commands go to stdout, or to the files the runner names in `GITHUB_ENV`, `GITHUB_PATH` and
 //! `GITHUB_STATE` when it provides them.
 
@@ -193,7 +193,7 @@ impl CommandBuilder {
         self
     }
 
-    /// Finishes the command.
+    /// Returns the command with the name, message and properties set so far.
     #[must_use]
     pub fn build(self) -> Command {
         let Self {
@@ -210,6 +210,8 @@ impl CommandBuilder {
 }
 
 /// A workflow command, displayed as `::name key=value,...::message` for the runner to read.
+///
+/// Property values are escaped when displayed, while the message is written as is.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Command {
     name: String,
@@ -218,7 +220,7 @@ pub struct Command {
 }
 
 impl Command {
-    /// Creates a command from its name, message and properties.
+    /// Creates a command from its name, message and properties, without escaping any of them.
     #[must_use]
     pub fn new(name: String, message: String, props: HashMap<String, String>) -> Self {
         Self {
@@ -257,7 +259,7 @@ pub fn issue(cmd: &Command) {
 /// A key or value that cannot be written as a file command.
 #[derive(thiserror::Error, Debug)]
 pub enum ValueError {
-    /// The key or value contains the delimiter that would end it early.
+    /// The key or value contains the delimiter generated for this message.
     #[error("should not contain delimiter `{delimiter}`")]
     ContainsDelimiter {
         /// The delimiter generated for this message.
@@ -268,7 +270,7 @@ pub enum ValueError {
 /// Failure to issue a file command.
 #[derive(thiserror::Error, Debug)]
 pub enum FileCommandError {
-    /// The runner provides no file for this command.
+    /// The `GITHUB_*` variable naming the command file is unset or not valid Unicode.
     #[error("missing env variable for file command {cmd}")]
     Missing {
         /// Why reading the `GITHUB_*` variable that names the file failed.
@@ -409,6 +411,9 @@ where
 }
 
 /// Issues an annotation at `level`, optionally pointing at a source range.
+///
+/// A [`LogLevel::Debug`] message is a log line rather than an annotation, so the runner ignores
+/// its properties.
 pub fn issue_level(
     level: LogLevel,
     message: impl Into<String>,
