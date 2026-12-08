@@ -1,82 +1,162 @@
-/// Replaces invalid identifier chars.
-fn replace_invalid_identifier_chars(s: &str) -> String {
-    s.strip_prefix('$')
-        .unwrap_or(s)
-        .replace(|c: char| !c.is_alphanumeric() && c != '_', "_")
+//! Rust identifiers for the input names of an action manifest.
+//!
+//! An input name may contain characters Rust does not allow in identifiers, so a name is reduced
+//! to identifier characters, converted to the item's conventional case, and kept clear of
+//! keywords.
+
+use heck::{ToSnakeCase, ToUpperCamelCase};
+use proc_macro2::Span;
+
+/// Returns the `snake_case` accessor function for input `name`.
+pub fn accessor(name: &str) -> syn::Ident {
+    ident(&cased(name, ToSnakeCase::to_snake_case), "input_")
 }
 
-/// Replaces numeric at the beginning of a string.
-fn replace_numeric_start(s: &str) -> String {
-    if s.chars().next().is_some_and(char::is_numeric) {
-        format!("_{s}")
+/// Returns the `UpperCamelCase` enum variant for input `name`.
+pub fn variant(name: &str) -> syn::Ident {
+    ident(
+        &cased(name, ToUpperCamelCase::to_upper_camel_case),
+        "Input_",
+    )
+}
+
+/// Converts `name` to a case, keeping only identifier characters and a leading `_`.
+fn cased(name: &str, case: impl Fn(&str) -> String) -> String {
+    // Characters Rust does not allow in an identifier separate words.
+    let words: String = name
+        .chars()
+        .map(|c| {
+            if unicode_ident::is_xid_continue(c) {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let cased = case(&words);
+    if name.starts_with('_') {
+        format!("_{cased}")
     } else {
-        s.to_string()
+        cased
     }
 }
 
-/// Removes excessive underscores.
-fn remove_excess_underscores(s: &str) -> String {
-    let mut result = String::new();
-    let mut char_iter = s.chars().peekable();
-
-    while let Some(c) = char_iter.next() {
-        let next_c = char_iter.peek();
-        if c != '_' || !matches!(next_c, Some('_')) {
-            result.push(c);
-        }
+/// Builds an identifier from a cased name, using `fallback` for a name without any letters.
+///
+/// The fallback ends in `_`, which case conversion never produces, so only another name without
+/// letters can clash with it.
+///
+/// A name that cannot start an identifier, such as one starting with a digit, gets a leading `_`.
+/// Keywords become raw identifiers, except the four that cannot, which get a trailing `_`.
+fn ident(name: &str, fallback: &str) -> syn::Ident {
+    let name = match name.chars().next() {
+        None => fallback.to_owned(),
+        Some(_) if name.chars().all(|c| c == '_') => fallback.to_owned(),
+        Some(first) if unicode_ident::is_xid_start(first) || first == '_' => name.to_owned(),
+        Some(_) => format!("_{name}"),
+    };
+    // `name` now starts with an identifier start or `_` and continues with identifier characters,
+    // so neither constructor panics.
+    if matches!(name.as_str(), "crate" | "self" | "super" | "Self") {
+        syn::Ident::new(&format!("{name}_"), Span::call_site())
+    } else if is_keyword(&name) {
+        syn::Ident::new_raw(&name, Span::call_site())
+    } else {
+        syn::Ident::new(&name, Span::call_site())
     }
-
-    result
 }
 
-/// Capitalizes a string.
-fn capitalize(s: &str) -> String {
-    let mut c = s.chars();
-    match c.next() {
-        None => String::new(),
-        Some(f) => f.to_uppercase().chain(c).collect(),
-    }
+/// Reports whether `name` is a strict or reserved keyword in any Rust edition.
+fn is_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "gen"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "macro"
+            | "override"
+            | "priv"
+            | "try"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+    )
 }
 
-/// Converts a string to enum variant identifier.
-pub fn str_to_enum_variant(s: &str) -> syn::Ident {
-    let parts: Vec<_> = s.split([' ', '_', '-']).map(capitalize).collect();
-    parse_str(&parts.join(""))
-}
+#[cfg(test)]
+mod tests {
+    use similar_asserts::assert_eq as sim_assert_eq;
 
-/// Converts a string to identifier
-pub fn parse_str(s: &str) -> syn::Ident {
-    if s.is_empty() {
-        return quote::format_ident!("empty_");
-        // return syn::Ident::new("empty_", Span::call_site());
+    #[test]
+    fn accessor() {
+        // Case and separators
+        sim_assert_eq!(super::accessor("my-input").to_string(), "my_input");
+        sim_assert_eq!(super::accessor("my input").to_string(), "my_input");
+        sim_assert_eq!(
+            super::accessor("registryToken").to_string(),
+            "registry_token"
+        );
+        sim_assert_eq!(super::accessor("_private").to_string(), "_private");
+
+        // Names that cannot start an identifier or have no letters
+        sim_assert_eq!(super::accessor("2fa").to_string(), "_2fa");
+        sim_assert_eq!(super::accessor("--").to_string(), "input_");
+        sim_assert_eq!(super::accessor("_").to_string(), "input_");
+        sim_assert_eq!(super::accessor("x²").to_string(), "x");
+
+        // Keywords, including `gen` of the 2024 edition
+        sim_assert_eq!(super::accessor("type").to_string(), "r#type");
+        sim_assert_eq!(super::accessor("gen").to_string(), "r#gen");
+        sim_assert_eq!(super::accessor("self").to_string(), "self_");
     }
 
-    if s.chars().all(|c| c == '_') {
-        return quote::format_ident!("underscore_");
-        // return syn::Ident::new("underscore_", Span::call_site());
+    #[test]
+    fn variant() {
+        sim_assert_eq!(super::variant("my-input").to_string(), "MyInput");
+        sim_assert_eq!(super::variant("err").to_string(), "Err");
+        sim_assert_eq!(super::variant("self").to_string(), "Self_");
+        sim_assert_eq!(super::variant("2fa").to_string(), "_2fa");
+        sim_assert_eq!(super::variant("").to_string(), "Input_");
     }
-
-    let s = replace_invalid_identifier_chars(s);
-    let s = replace_numeric_start(&s);
-    let s = remove_excess_underscores(&s);
-
-    if s.is_empty() {
-        return quote::format_ident!("invalid_");
-        // return syn::Ident::new("invalid_", Span::call_site());
-    }
-
-    let keywords = [
-        "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn",
-        "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
-        "return", "self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use",
-        "where", "while", "abstract", "become", "box", "do", "final", "macro", "override", "priv",
-        "typeof", "unsized", "virtual", "yield", "async", "await", "try",
-    ];
-    if keywords.iter().any(|&keyword| keyword == s) {
-        return quote::format_ident!("{}_", s);
-        // return syn::Ident::new(&format!("{}_", s), Span::call_site());
-    }
-
-    quote::format_ident!("{}", s)
-    // syn::Ident::new(&s, Span::call_site())
 }

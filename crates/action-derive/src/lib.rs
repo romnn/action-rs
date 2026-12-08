@@ -22,9 +22,9 @@ fn resolve_path(path: impl AsRef<Path>) -> PathBuf {
 
 fn quote_option<T: quote::ToTokens>(value: Option<&T>) -> TokenStream {
     if let Some(v) = value {
-        quote! { Some(#v) }
+        quote! { ::core::option::Option::Some(#v) }
     } else {
-        quote! { None }
+        quote! { ::core::option::Option::None }
     }
 }
 
@@ -62,8 +62,17 @@ fn manifest_path(attr: &syn::Attribute) -> syn::Result<syn::LitStr> {
 /// - one associated function per input that parses its value as any `action_core::input::Parse`
 ///   type.
 ///
+/// An input's variant is its name in `UpperCamelCase` and its function its name in `snake_case`,
+/// so `registry-token` becomes `RegistryToken` and `registry_token()`.
+/// Characters Rust does not allow in identifiers separate words, and a name starting with a digit
+/// gets a leading `_`.
+/// A keyword becomes a raw identifier such as `r#type`, except `crate`, `self`, `super` and `Self`,
+/// which get a trailing `_`.
+///
 /// A missing or malformed attribute, a manifest that cannot be read or parsed, and inputs whose
-/// generated names clash with each other or with the items above are compile errors.
+/// variant or function clashes with another input's, with `inputs()`, or with the `parse`,
+/// `parse_from` or `default` method its type gets from `action_core::Parse` or `Default` are
+/// compile errors.
 #[proc_macro_derive(Action, attributes(action))]
 pub fn action_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let ast = syn::parse_macro_input!(input as syn::DeriveInput);
@@ -96,7 +105,7 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
         .inputs
         .keys()
         .map(|name| {
-            let variant = ident::str_to_enum_variant(name);
+            let variant = ident::variant(name);
             let doc = format!("The `{name}` input.");
             quote! {
                 #[doc = #doc]
@@ -109,8 +118,8 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
         .inputs
         .keys()
         .map(|name| {
-            let variant = ident::str_to_enum_variant(name);
-            quote! { #name => Ok(Self::#variant) }
+            let variant = ident::variant(name);
+            quote! { #name => ::core::result::Result::Ok(Self::#variant) }
         })
         .collect();
 
@@ -123,12 +132,12 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
             #(#input_enum_variants,)*
         }
 
-        impl std::str::FromStr for #input_enum_ident {
+        impl ::core::str::FromStr for #input_enum_ident {
             type Err = ();
-            fn from_str(input: &str) -> Result<Self, Self::Err> {
+            fn from_str(input: &str) -> ::core::result::Result<Self, ()> {
                 match input {
                     #(#input_enum_matches,)*
-                    _  => Err(()),
+                    _  => ::core::result::Result::Err(()),
                 }
             }
         }
@@ -138,14 +147,18 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
         impl #impl_generics ::action_core::Parse for #struct_name #ty_generics #where_clause {
             type Input = #input_enum_ident;
 
-            fn parse_from<E: ::action_core::env::Read>(env: &E) -> std::collections::HashMap<Self::Input, Option<String>> {
+            fn parse_from<E: ::action_core::env::Read>(
+                env: &E,
+            ) -> ::std::collections::HashMap<Self::Input, ::core::option::Option<::std::string::String>> {
                 Self::inputs().iter().filter_map(|(name, input)| {
                     let ::core::result::Result::Ok(value) =
-                        ::action_core::input::ParseInput::parse_input::<String>(env, name);
-                    let default = input.default.map(|s| s.to_string());
-                    match std::str::FromStr::from_str(&name) {
-                        Ok(variant) => Some((variant, value.or(default))),
-                        Err(_) => None,
+                        ::action_core::input::ParseInput::parse_input::<::std::string::String>(env, name);
+                    let default = input.default.map(::std::string::ToString::to_string);
+                    match ::core::str::FromStr::from_str(name) {
+                        ::core::result::Result::Ok(variant) => {
+                            ::core::option::Option::Some((variant, value.or(default)))
+                        }
+                        ::core::result::Result::Err(()) => ::core::option::Option::None,
                     }
                 }).collect()
             }
@@ -168,18 +181,25 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
 
 /// Rejects an input whose generated accessor or enum variant clashes with another generated item.
 fn check_generated_names(manifest: &Manifest, path: &syn::LitStr) -> syn::Result<()> {
-    let mut accessors: HashMap<String, String> = ["inputs", "NAME", "DESCRIPTION", "AUTHOR"]
-        .into_iter()
-        .map(|item| (item.to_string(), format!("the generated `{item}`")))
-        .collect();
+    // Accessors are `snake_case`, so only these functions can clash with them.
+    // An accessor named like a trait method would shadow it in calls such as `MyAction::parse()`.
+    let mut accessors: HashMap<String, String> = [
+        ("inputs", "the generated `inputs`"),
+        ("parse", "`action_core::Parse::parse`"),
+        ("parse_from", "`action_core::Parse::parse_from`"),
+        ("default", "`Default::default`"),
+    ]
+    .into_iter()
+    .map(|(item, owner)| (item.to_string(), owner.to_string()))
+    .collect();
     let mut variants = HashMap::new();
     // Sorted, so the error names the same pair of inputs on every build.
     let mut names: Vec<&String> = manifest.inputs.keys().collect();
     names.sort();
     for name in names {
         for (generated, taken) in [
-            (ident::parse_str(name).to_string(), &mut accessors),
-            (ident::str_to_enum_variant(name).to_string(), &mut variants),
+            (ident::accessor(name).to_string(), &mut accessors),
+            (ident::variant(name).to_string(), &mut variants),
         ] {
             if let Some(other) = taken.insert(generated.clone(), format!("input `{name}`")) {
                 return Err(syn::Error::new_spanned(
@@ -205,13 +225,16 @@ fn input_impl_methods(manifest: &Manifest) -> TokenStream {
         .inputs
         .keys()
         .map(|name| {
-            let fn_name = ident::parse_str(name);
+            let fn_name = ident::accessor(name);
             let doc = format!(
                 "Parses the `{name}` input as `T`, or returns `Ok(None)` when it is unset or empty."
             );
             quote! {
                 #[doc = #doc]
-                pub fn #fn_name<T>() -> Result<Option<T>, <T as ::action_core::input::Parse>::Error>
+                pub fn #fn_name<T>() -> ::core::result::Result<
+                    ::core::option::Option<T>,
+                    <T as ::action_core::input::Parse>::Error,
+                >
                 where T: ::action_core::input::Parse {
                     let env = ::action_core::env::OsEnv::default();
                     ::action_core::input::ParseInput::parse_input::<T>(&env, #name)
@@ -244,10 +267,10 @@ fn input_impl_methods(manifest: &Manifest) -> TokenStream {
         pub fn inputs() -> ::std::collections::HashMap<
             &'static str, ::action_core::input::Input<'static>
         > {
-            static inputs: &'static [(&'static str, ::action_core::input::Input<'static>)] = &[
+            static INPUTS: &[(&str, ::action_core::input::Input<'static>)] = &[
                 #(#inputs,)*
             ];
-            inputs.iter().cloned().collect()
+            INPUTS.iter().cloned().collect()
         }
 
         /// Name of this action.
@@ -257,7 +280,7 @@ fn input_impl_methods(manifest: &Manifest) -> TokenStream {
         pub const DESCRIPTION: &str = #description;
 
         /// Author of this action, when its manifest names one.
-        pub const AUTHOR: Option<&str> = #author;
+        pub const AUTHOR: ::core::option::Option<&str> = #author;
 
         #derived_methods
     }
