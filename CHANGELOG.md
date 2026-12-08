@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Breaking: the `Action` derive names an input's function in `snake_case` and keeps keywords as
+  raw identifiers**, so `registryToken` becomes `registry_token()` and `type` becomes `r#type()`
+  instead of `type_()`.
+  Inputs named after keywords such as `gen` or `self`, or named `err`, now compile, while inputs
+  named `parse` or `parse_from`, which would shadow the methods of `Parse`, are a compile error.
 - **Breaking: the `Action` derive generates the `NAME`, `DESCRIPTION` and `AUTHOR` constants**
   instead of the `name()`, `description()` and `author()` functions, so inputs with those names
   compile.
@@ -9,7 +14,7 @@
   manifest without `name` or `description`, which GitHub requires, is a compile error naming the
   missing key.
   Inputs whose generated accessor or variant clashes with another, such as `my-input` and
-  `my_input`, or with `inputs()` or one of the constants, are a compile error naming both.
+  `my_input`, or with `inputs()`, are a compile error naming both.
 - **Breaking: `export_var` and `add_path` no longer change the environment they are given**,
   unlike `exportVariable` and `addPath` of `@actions/core`.
   Changing the process environment is undefined behavior outside Windows while another thread
