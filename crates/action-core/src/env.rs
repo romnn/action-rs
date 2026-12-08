@@ -44,6 +44,10 @@ pub trait Read {
 }
 
 /// Sets environment variables.
+///
+/// [`OsEnv`] does not implement it: setting a process environment variable is undefined behavior
+/// on most platforms while another thread reads the environment, which a safe method cannot rule
+/// out.
 pub trait Write {
     /// Set value for environment.
     fn set<K, V>(&self, key: K, value: V)
@@ -73,7 +77,7 @@ impl Write for EnvMap {
     }
 }
 
-/// The environment of the current process.
+/// The environment of the current process, which this crate only reads.
 #[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OsEnv;
 
@@ -83,26 +87,6 @@ impl Read for OsEnv {
         K: AsRef<OsStr>,
     {
         std::env::var_os(key)
-    }
-}
-
-impl Write for OsEnv {
-    fn set<K, V>(&self, key: K, value: V)
-    where
-        K: AsRef<OsStr>,
-        V: AsRef<OsStr>,
-    {
-        // SAFETY: Not upheld in general.
-        // Outside Windows, `set_var` is sound only while no other thread accesses the
-        // environment, including implicitly through libc calls such as DNS lookups.
-        // A safe method cannot require that of its callers.
-        #[expect(
-            unsafe_code,
-            reason = "making the setter sound changes the public API; tracked in #1"
-        )]
-        unsafe {
-            std::env::set_var(key, value);
-        }
     }
 }
 
