@@ -1,3 +1,5 @@
+//! Path conversion and workflow-command escaping helpers.
+
 use std::ffi::OsStr;
 
 /// `toPosixPath` converts the given path to the posix form.
@@ -23,6 +25,7 @@ pub fn to_platform_path(path: impl AsRef<str>) -> String {
         .replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR)
 }
 
+/// Escapes `data` for the message of a workflow command.
 pub fn escape_data(data: impl AsRef<str>) -> String {
     data.as_ref()
         .replace('%', "%25")
@@ -30,6 +33,7 @@ pub fn escape_data(data: impl AsRef<str>) -> String {
         .replace('\n', "%0A")
 }
 
+/// Escapes `prop` for a property value of a workflow command.
 pub fn escape_property(prop: impl AsRef<str>) -> String {
     prop.as_ref()
         .replace('%', "%25")

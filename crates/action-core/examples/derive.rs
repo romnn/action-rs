@@ -1,31 +1,27 @@
-#[cfg(not(feature = "derive"))]
-fn main() {
-    panic!(r#"feature "derive" must be enabled for this example"#);
-}
+//! Derives typed accessors for the inputs declared in `myaction.yml` and reads them.
 
-#[cfg(feature = "derive")]
-fn main() {
-    use action_core::{Action, Parse, env};
-    use std::collections::HashMap;
+use action_core::{Action, Parse, env, input::ParseInput};
+use std::collections::HashMap;
 
-    #[derive(Action)]
-    #[action = "./examples/myaction.yml"]
-    struct MyAction {}
+#[derive(Action)]
+#[action = "./examples/myaction.yml"]
+struct MyAction {}
 
-    // parse all values into a map
+fn main() -> color_eyre::Result<()> {
+    color_eyre::install()?;
+
+    // Parse all values into a map
     let inputs: HashMap<MyActionInput, Option<String>> = MyAction::parse();
-    dbg!(&inputs);
+    println!("{inputs:?}");
 
-    // parse single value as type T
-    let resolve_versions: Option<bool> = MyAction::resolve_versions::<bool>().unwrap();
-    dbg!(&resolve_versions);
+    // Parse a single value as type T
+    let resolve_versions: Option<bool> = MyAction::resolve_versions::<bool>()?;
+    println!("{resolve_versions:?}");
 
-    {
-        use action_core::input::ParseInput;
-        // parse single value as type T using string name
-        // this is not recommended, as changes to the action.yml file go unnoticed.
-        let env = env::OsEnv;
-        let value: Option<String> = env.parse_input::<String>("input name").unwrap();
-        dbg!(&value);
-    }
+    // Parse a single value by its name.
+    // This is not recommended, because changes to the action.yml file go unnoticed.
+    let value: Option<String> = env::OsEnv.parse_input::<String>("input name")?;
+    println!("{value:?}");
+
+    Ok(())
 }

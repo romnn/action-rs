@@ -1,3 +1,8 @@
+//! Port of the `@actions/io` package of the GitHub Actions toolkit.
+//!
+//! Not implemented yet.
+
+#[doc(hidden)]
 #[must_use]
 pub fn add(left: usize, right: usize) -> usize {
     left + right

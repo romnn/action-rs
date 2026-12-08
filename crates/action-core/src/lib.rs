@@ -1,3 +1,9 @@
+//! Toolkit for writing GitHub Actions in Rust: inputs, logging, annotations and workflow commands.
+//!
+//! It mirrors the `@actions/core` package of the JavaScript toolkit.
+//! Commands go to stdout, or to the files the runner names in `GITHUB_ENV`, `GITHUB_PATH` and
+//! `GITHUB_STATE` when it provides them.
+
 pub mod env;
 pub mod input;
 pub mod summary;
@@ -9,11 +15,16 @@ use std::path::Path;
 #[cfg(feature = "derive")]
 pub use action_derive::Action;
 
+/// Severity of an annotation issued with [`issue_level`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
 pub enum LogLevel {
+    /// A debug message, shown only when step debug logging is enabled.
     Debug,
+    /// An error annotation.
     Error,
+    /// A warning annotation.
     Warning,
+    /// A notice annotation.
     Notice,
 }
 
@@ -99,14 +110,20 @@ fn prepend_to_path(
     Ok(())
 }
 
+/// Reads the inputs an action declares in its manifest, as implemented by the `Action` derive.
+///
+/// An input without a value maps to its manifest default, or to `None` without one.
 pub trait Parse {
+    /// The enum with one variant per declared input.
     type Input;
 
+    /// Reads every declared input from the process environment.
     #[must_use]
     fn parse() -> HashMap<Self::Input, Option<String>> {
         Self::parse_from(&env::OsEnv)
     }
 
+    /// Reads every declared input from `env`.
     #[must_use]
     fn parse_from<E: env::Read>(env: &E) -> HashMap<Self::Input, Option<String>>;
 }
@@ -118,6 +135,7 @@ pub fn set_command_echo(enabled: bool) {
     issue(&CommandBuilder::new("echo", if enabled { "on" } else { "off" }).build());
 }
 
+/// Process exit code of an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
 pub enum ExitCode {
     /// A code indicating that the action was successful
@@ -142,62 +160,69 @@ pub fn is_debug() -> bool {
         .unwrap_or(false)
 }
 
+/// Builds a [`Command`] from its name, message and properties.
 #[derive(Debug)]
 pub struct CommandBuilder {
-    command: String,
+    name: String,
     message: String,
     props: HashMap<String, String>,
 }
 
 impl CommandBuilder {
+    /// Starts a command named `name` with `message`.
     #[must_use]
-    pub fn new(command: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn new(name: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
-            command: command.into(),
+            name: name.into(),
             message: message.into(),
             props: HashMap::new(),
         }
     }
 
+    /// Adds a property, replacing an earlier value for the same key.
     #[must_use]
     pub fn property(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.props.insert(key.into(), value.into());
         self
     }
 
+    /// Adds every property of `props`, replacing earlier values for the same keys.
     #[must_use]
     pub fn properties(mut self, props: HashMap<String, String>) -> Self {
         self.props.extend(props);
         self
     }
 
+    /// Finishes the command.
     #[must_use]
     pub fn build(self) -> Command {
         let Self {
-            command,
+            name,
             message,
             props,
         } = self;
         Command {
-            command,
+            name,
             message,
             props,
         }
     }
 }
 
+/// A workflow command, displayed as `::name key=value,...::message` for the runner to read.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Command {
-    command: String,
+    name: String,
     message: String,
     props: HashMap<String, String>,
 }
 
 impl Command {
+    /// Creates a command from its name, message and properties.
     #[must_use]
-    pub fn new(command: String, message: String, props: HashMap<String, String>) -> Self {
+    pub fn new(name: String, message: String, props: HashMap<String, String>) -> Self {
         Self {
-            command,
+            name,
             message,
             props,
         }
@@ -207,7 +232,7 @@ impl Command {
 impl std::fmt::Display for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         const CMD_STRING: &str = "::";
-        write!(f, "{}{}", CMD_STRING, self.command)?;
+        write!(f, "{}{}", CMD_STRING, self.name)?;
         if !self.props.is_empty() {
             write!(f, " ")?;
         }
@@ -224,35 +249,50 @@ impl std::fmt::Display for Command {
     }
 }
 
+/// Writes a workflow command to stdout, where the runner reads it.
 pub fn issue(cmd: &Command) {
     println!("{cmd}");
 }
 
+/// A key or value that cannot be written as a file command.
 #[derive(thiserror::Error, Debug)]
 pub enum ValueError {
+    /// The key or value contains the delimiter that would end it early.
     #[error("should not contain delimiter `{delimiter}`")]
-    ContainsDelimiter { delimiter: String },
+    ContainsDelimiter {
+        /// The delimiter generated for this message.
+        delimiter: String,
+    },
 }
 
+/// Failure to issue a file command.
 #[derive(thiserror::Error, Debug)]
 pub enum FileCommandError {
+    /// The runner provides no file for this command.
     #[error("missing env variable for file command {cmd}")]
     Missing {
+        /// Why reading the `GITHUB_*` variable that names the file failed.
         source: std::env::VarError,
+        /// The file command, such as `ENV` or `PATH`.
         cmd: String,
     },
+    /// Appending to the command file failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
+    /// The message cannot be written as a file command.
     #[error(transparent)]
     Value(#[from] ValueError),
 }
 
+/// Failure to issue a workflow command.
 #[derive(thiserror::Error, Debug)]
 pub enum CommandError {
+    /// Issuing the file command failed.
     #[error(transparent)]
     File(#[from] FileCommandError),
 
+    /// The key or value cannot be written as a file command.
     #[error(transparent)]
     Value(#[from] ValueError),
 }
@@ -277,11 +317,15 @@ pub fn issue_file_command(
     Ok(())
 }
 
+/// Failure to add a directory to `PATH`.
 #[derive(thiserror::Error, Debug)]
 pub enum AddPathError {
+    /// Persisting the directory for later steps failed.
     #[error(transparent)]
     File(#[from] FileCommandError),
 
+    /// The directory cannot be joined into `PATH`, for example because it contains the path
+    /// separator.
     #[error(transparent)]
     Join(#[from] std::env::JoinPathsError),
 }
@@ -291,7 +335,7 @@ pub enum AddPathError {
 /// Persisted for this action and future actions.
 ///
 /// # Errors
-/// If the file command
+/// If the directory cannot be joined into `PATH`, or the file command fails.
 pub fn add_path(
     env: &(impl env::Read + env::Write),
     path: impl AsRef<Path>,
@@ -316,13 +360,20 @@ pub fn add_path(
 //     issue();
 // }
 
+/// The title of an annotation and the source range it points at.
 #[derive(Default, Debug, Hash, PartialEq, Eq)]
 pub struct AnnotationProperties {
+    /// Title of the annotation.
     pub title: Option<String>,
+    /// Path of the annotated file.
     pub file: Option<String>,
+    /// First line of the annotated range, starting at 1.
     pub start_line: Option<usize>,
+    /// Last line of the annotated range.
     pub end_line: Option<usize>,
+    /// First column of the annotated range, starting at 1.
     pub start_column: Option<usize>,
+    /// Last column of the annotated range.
     pub end_column: Option<usize>,
 }
 
@@ -357,7 +408,7 @@ where
     }
 }
 
-/// Adds an error issue.
+/// Issues an annotation at `level`, optionally pointing at a source range.
 pub fn issue_level(
     level: LogLevel,
     message: impl Into<String>,
@@ -381,6 +432,9 @@ pub fn issue_level(
 //     issue_level(LogLevel::Error, message, props);
 // }
 
+/// Writes a debug message, shown only when step debug logging is enabled.
+///
+/// Takes the same arguments as [`format!`].
 #[macro_export]
 macro_rules! debug {
         ($($arg:tt)*) => {{
@@ -392,6 +446,9 @@ macro_rules! debug {
         }};
     }
 
+/// Issues a warning annotation.
+///
+/// Takes the same arguments as [`format!`].
 #[macro_export]
 macro_rules! warning {
     ($($arg:tt)*) => {{
@@ -403,6 +460,9 @@ macro_rules! warning {
     }};
 }
 
+/// Issues an error annotation.
+///
+/// Takes the same arguments as [`format!`].
 #[macro_export]
 macro_rules! error {
     ($($arg:tt)*) => {{
@@ -414,6 +474,9 @@ macro_rules! error {
     }};
 }
 
+/// Issues a notice annotation.
+///
+/// Takes the same arguments as [`format!`].
 #[macro_export]
 macro_rules! notice {
     ($($arg:tt)*) => {{
@@ -425,6 +488,9 @@ macro_rules! notice {
     }};
 }
 
+/// Writes a line to the log.
+///
+/// Takes the same arguments as [`println!`].
 #[macro_export]
 macro_rules! info {
     ($($arg:tt)*) => { println!($($arg)*); };
