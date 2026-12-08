@@ -59,8 +59,8 @@
 //! - The runner matches with minimatch 3, which reads a bracket expression with a reversed range,
 //!   such as `[z-a]`, as its literal text, where this port matches nothing for it, so `[z-al]`
 //!   matches `l` here and the name `[z-al]` there.
-//!   It reads `[!]` and `[^]` as any one character, below the search path `!` or `^`, where they
-//!   match nothing here.
+//!   It reads `[!]` and `[^]` as any one character, where here they match their literal text, or
+//!   nothing when they set the search path themselves.
 //! - The runner does not follow symbolic links unless the expression passes
 //!   `--follow-symbolic-links`, where [`hash_files`] follows them by default, as `@actions/glob`
 //!   does.

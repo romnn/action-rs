@@ -11,7 +11,7 @@ The expression is evaluated by a script bundled with the runner, not by the publ
 The two references disagree.
 Runner v2.338.2 bundles the pattern code of `@actions/glob` with minimatch 3, while the published `@actions/glob` 0.7.0 uses minimatch 10.
 Minimatch 3 reads a bracket expression with a reversed range, such as `[z-a]`, as its literal text, and `[!]` and `[^]` as any one character.
-Minimatch 10 matches nothing for either.
+Minimatch 10 matches nothing for a reversed range, and reads `[!]` and `[^]` as their literal text, such as a file named `[!]`.
 The runner also does not follow symbolic links by default, and takes its working directory as the workspace.
 
 Search roots decide the order of the walk, and with it the hash.
@@ -25,7 +25,7 @@ Search roots decide the order of the walk, and with it the hash.
 - **Search roots** are inferred with a port of the official search-path parser, while names are matched with minimatch 10 semantics, so the walk visits paths in the order of both references.
 - **Hash differences from the runner** are documented in the crate docs and the changelog, each with the files it adds or drops:
   - a reversed range such as `[z-a]` matches nothing here and its literal text in the runner;
-  - `[!]` and `[^]` match nothing here and any one character in the runner;
+  - `[!]` and `[^]` match their literal text here, and nothing when they set the search path themselves, where the runner reads them as any one character;
   - `hash_files` follows symbolic links by default, as `@actions/glob` does, where the runner does not;
   - the workspace is `GITHUB_WORKSPACE`, then the working directory, where the runner uses its working directory;
   - a matched path whose `..` components leave the workspace is outside it, where the runner compares text and hashes it.
