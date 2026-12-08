@@ -18,6 +18,8 @@
   or captures the output, passes it to listeners in chunks or whole lines, writes input to stdin,
   and fails with an `ExecError` carrying the exit status on a non-zero exit code or, when asked,
   on output to stderr.
+  Like the `delay` option, `Exec::stream_close_timeout` bounds how long output is still read after
+  the tool exits, 10 seconds by default.
 - **Breaking: the placeholder `add` function of `action-exec` is removed.**
 - **`set_output` sets an output of the step**, through the file `GITHUB_OUTPUT` names or the
   legacy `set-output` command.

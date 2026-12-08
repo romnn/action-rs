@@ -5,12 +5,14 @@ use std::ffi::OsString;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
-/// Returns the path of the executable file that runs `tool`.
+/// Returns the absolute path of the executable file that runs `tool`.
 ///
 /// A tool with a directory, such as `./build.sh`, is taken relative to `current_dir`, itself
 /// relative to the working directory of the process.
 /// A bare file name is looked up in the directories of the `PATH` of `env`, in order, but never in
 /// the working directory.
+/// A relative directory in `PATH` is taken relative to the working directory of the process, where
+/// it is checked, and not to `current_dir`, where the tool runs.
 /// On Windows, the extensions in the `PATHEXT` of `env` are also tried after the name.
 pub(crate) async fn which(
     tool: &Path,
@@ -34,7 +36,10 @@ pub(crate) async fn which(
         if dir.as_os_str().is_empty() {
             continue;
         }
-        if let Some(path) = find_executable(&dir.join(tool), &extensions).await {
+        let Ok(path) = std::path::absolute(dir.join(tool)) else {
+            continue;
+        };
+        if let Some(path) = find_executable(&path, &extensions).await {
             return Some(path);
         }
     }
@@ -76,12 +81,9 @@ async fn find_executable(path: &Path, extensions: &[OsString]) -> Option<PathBuf
 
 cfg_select! {
     unix => {
-        /// Whether any execute bit of the file is set.
-        ///
-        /// The toolkit only accepts the bit that applies to the current user, group or others.
-        fn is_executable(_path: &Path, metadata: &Metadata, _extensions: &[OsString]) -> bool {
-            use std::os::unix::fs::PermissionsExt as _;
-            metadata.permissions().mode() & 0o111 != 0
+        /// Whether the current user may execute the file.
+        fn is_executable(path: &Path, _metadata: &Metadata, _extensions: &[OsString]) -> bool {
+            rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
         }
     }
     _ => {

@@ -1,9 +1,10 @@
 //! Tests that run real child processes: `sh` on Unix and `cmd` on Windows.
 
-use crate::{Exec, ExecError, Output};
+use crate::{Exec, ExecError, Output, command_line};
 use action_core::env::{EnvMap, OsEnv};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Runs `unix` with `sh -c`, or `windows` with `cmd /D /C` on Windows.
 fn shell<'a>(unix: &str, windows: &str) -> Exec<'a> {
@@ -63,6 +64,13 @@ cfg_select! {
     }
 }
 
+#[test]
+fn echoes_the_command_line() {
+    let args = ["-c", "echo a b"].map(OsString::from);
+    let line = command_line(Path::new("/bin/sh"), &args);
+    assert_eq!(line, "[command]/bin/sh -c echo a b");
+}
+
 #[tokio::test]
 async fn returns_success() {
     let status = shell("exit 0", "exit 0").run(&OsEnv).await.expect("run");
@@ -102,15 +110,40 @@ async fn writes_input_to_stdin() {
 }
 
 #[tokio::test]
-async fn tolerates_a_tool_that_ignores_its_input() {
-    // The tool exits without reading, so writing a large input hits a closed pipe.
+async fn tolerates_a_tool_that_closes_its_input() {
+    // The tool closes its stdin without reading, and the input is larger than a pipe holds, so
+    // writing it fails with a broken pipe.
     let input = vec![b'x'; 1024 * 1024];
-    let status = shell("exit 0", "exit 0")
+    let status = shell("exec 0<&-; sleep 0.1", "exit 0")
         .input(input)
         .run(&OsEnv)
         .await
         .expect("run");
     assert!(status.success());
+}
+
+#[tokio::test]
+async fn writes_input_while_reading_output() {
+    // The tool fills its stdout pipe before it reads its stdin, so writing all of the input before
+    // reading any output would deadlock.
+    let output_bytes = 256 * 1024;
+    let unix = "dd if=/dev/zero bs=1024 count=256 2>/dev/null; cat >/dev/null";
+    let windows = "(for /L %i in (1,1,4096) do @echo \
+                   012345678901234567890123456789012345678901234567890123456789012)\
+                   & findstr /R . >nul";
+    let run = shell(unix, windows)
+        .input("x\n".repeat(128 * 1024))
+        .silent()
+        .output(&OsEnv);
+    let output = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .expect("no deadlock")
+        .expect("run");
+    assert!(
+        output.stdout.len() >= output_bytes,
+        "expected at least {output_bytes} bytes, got {}",
+        output.stdout.len()
+    );
 }
 
 #[tokio::test]
@@ -157,25 +190,21 @@ async fn passes_output_to_listeners() {
     assert_eq!(stderr_lines, ["err"]);
 }
 
-/// Writes lines in pieces with pauses between, so they arrive in separate chunks.
 #[cfg(unix)]
 #[tokio::test]
-async fn joins_lines_split_across_chunks() {
-    let mut chunks = 0;
+async fn passes_a_last_line_without_a_newline() {
     let mut stdout_lines = Vec::new();
     let output = Exec::new("sh")
         .arg("-c")
-        .arg(r"printf 'he'; sleep 0.2; printf 'llo\r\nwor'; sleep 0.2; printf 'ld'")
-        .on_stdout(|_| chunks += 1)
+        .arg(r"printf 'one\r\nprogress\r'")
         .on_stdout_line(|line| stdout_lines.push(line.to_owned()))
         .output(&OsEnv)
         .await
         .expect("run");
 
-    assert!(chunks >= 3, "expected at least 3 chunks, got {chunks}");
-    // The last line has no line ending and is passed when the tool exits.
-    assert_eq!(stdout_lines, ["hello", "world"]);
-    assert_eq!(output.stdout, "hello\r\nworld");
+    // The last line is passed when the output ends, and keeps its `\r` since no `\n` follows.
+    assert_eq!(stdout_lines, ["one", "progress\r"]);
+    assert_eq!(output.stdout, "one\r\nprogress\r");
 }
 
 #[tokio::test]
@@ -200,6 +229,19 @@ async fn reports_the_exit_code_before_stderr() {
         matches!(result, Err(ExecError::Failed { .. })),
         "expected a failed exit status, got {result:?}"
     );
+}
+
+#[tokio::test]
+async fn fails_on_stderr_with_an_ignored_exit_code() {
+    let result = shell("echo err >&2; exit 3", ">&2 echo err& exit 3")
+        .ignore_return_code()
+        .fail_on_stderr()
+        .run(&OsEnv)
+        .await;
+    let Err(ExecError::WroteStderr { status, .. }) = result else {
+        panic!("expected a stderr failure, got {result:?}");
+    };
+    assert_eq!(status.code(), Some(3));
 }
 
 #[tokio::test]
@@ -250,6 +292,18 @@ async fn sets_environment_variables() {
 }
 
 #[tokio::test]
+async fn sets_environment_variables_in_order() {
+    // The keys differ in case, which Windows ignores, so there only the later value is set.
+    let output = shell(r#"echo "$ACTION_EXEC_ORDER""#, "echo %ACTION_EXEC_ORDER%")
+        .env("Action_Exec_Order", "first")
+        .env("ACTION_EXEC_ORDER", "second")
+        .output(&OsEnv)
+        .await
+        .expect("run");
+    assert_eq!(lines(&output.stdout), ["second"]);
+}
+
+#[tokio::test]
 async fn fails_for_a_missing_tool() {
     let result = Exec::new("action-exec-missing-tool").run(&OsEnv).await;
     let Err(ExecError::NotFound { tool }) = result else {
@@ -290,4 +344,80 @@ async fn resolves_relative_tools_against_the_working_directory() {
         .await
         .expect("run");
     assert_eq!(lines(&output.stdout), ["relative"]);
+}
+
+/// The path of `path` relative to the working directory of this process.
+#[cfg(unix)]
+fn relative_to_current_dir(path: &Path) -> PathBuf {
+    let current_dir = std::env::current_dir().expect("current directory");
+    let mut relative: PathBuf = current_dir.components().skip(1).map(|_| "..").collect();
+    relative.push(path.strip_prefix("/").expect("absolute path"));
+    relative
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resolves_relative_path_entries_against_the_current_process() {
+    let tools = TempDir::new();
+    write_echo_script(tools.path());
+
+    // The tool runs in a directory deeper than the working directory of this process, so the
+    // relative entry, taken from where the tool runs, would not reach the script.
+    let elsewhere = TempDir::new();
+    let depth = std::env::current_dir()
+        .expect("current directory")
+        .components()
+        .count();
+    let deep: PathBuf = std::iter::repeat_n("nested", depth).collect();
+    let deep = elsewhere.path().join(deep);
+    std::fs::create_dir_all(&deep).expect("create nested directory");
+
+    let env = EnvMap::from_iter([("PATH", relative_to_current_dir(tools.path()))]);
+    let output = Exec::new("echo-arg")
+        .arg("found")
+        .current_dir(&deep)
+        .output(&env)
+        .await
+        .expect("run");
+    assert_eq!(lines(&output.stdout), ["found"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn skips_candidates_that_cannot_be_executed() {
+    let not_executable = TempDir::new();
+    std::fs::write(
+        not_executable.path().join("echo-arg"),
+        "#!/bin/sh\necho wrong\n",
+    )
+    .expect("write script");
+    let executable = TempDir::new();
+    write_echo_script(executable.path());
+
+    let path = std::env::join_paths([not_executable.path(), executable.path()]).expect("join");
+    let env = EnvMap::from_iter([("PATH", path)]);
+    let output = Exec::new("echo-arg")
+        .arg("right")
+        .output(&env)
+        .await
+        .expect("run");
+    assert_eq!(lines(&output.stdout), ["right"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stops_reading_streams_a_descendant_keeps_open() {
+    // The background `sleep` inherits stdout and keeps it open after the shell exits.
+    let started = std::time::Instant::now();
+    let output = Exec::new("sh")
+        .arg("-c")
+        .arg("sleep 3 & echo done")
+        .stream_close_timeout(Duration::from_millis(200))
+        .output(&OsEnv)
+        .await
+        .expect("run");
+    let elapsed = started.elapsed();
+
+    assert_eq!(output.stdout, "done\n");
+    assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
 }

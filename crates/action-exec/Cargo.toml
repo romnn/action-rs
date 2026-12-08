@@ -32,9 +32,12 @@ rustc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "time"] }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "process", "time"] }
 
 action-core.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt"] }

@@ -14,13 +14,14 @@ impl LineBuffer {
             self.pending.extend_from_slice(segment);
             // Every segment but the last one ended at a `\n`.
             if segments.peek().is_some() {
-                emit(&self.pending, &mut on_line);
+                let line = self.pending.strip_suffix(b"\r").unwrap_or(&self.pending);
+                emit(line, &mut on_line);
                 self.pending.clear();
             }
         }
     }
 
-    /// Passes the last line to `on_line`, if the output did not end with a line ending.
+    /// Passes the last line to `on_line` as it is, if the output did not end with a `\n`.
     pub(crate) fn finish(&mut self, mut on_line: impl FnMut(&str)) {
         if !self.pending.is_empty() {
             emit(&self.pending, &mut on_line);
@@ -31,7 +32,6 @@ impl LineBuffer {
 
 /// Decodes a whole line, so a UTF-8 character split across chunks stays intact.
 fn emit(line: &[u8], on_line: &mut impl FnMut(&str)) {
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
     on_line(&String::from_utf8_lossy(line));
 }
 
@@ -77,6 +77,11 @@ mod tests {
     #[test]
     fn passes_the_last_line_without_a_line_ending() {
         assert_eq!(split(&[b"one\ntw", b"o"]), ["one", "two"]);
+    }
+
+    #[test]
+    fn keeps_a_carriage_return_without_a_newline() {
+        assert_eq!(split(&[b"one\r\nprogress\r"]), ["one", "progress\r"]);
     }
 
     #[test]

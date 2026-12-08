@@ -25,32 +25,26 @@
 //! # }
 //! ```
 
-mod echo;
+mod console;
 mod lines;
+mod pipes;
 mod which;
 
 #[cfg(test)]
 mod tests;
 
 use action_core::env;
-use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::process::{Child, ChildStdin};
 
 /// The line ending of the platform, which ends the echoed command line.
 const EOL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
-/// How long the output of a tool is still read after it exits.
-///
-/// A descendant of the tool that inherited its stdout or stderr, such as a daemon it started,
-/// keeps the stream open after the tool exits.
-/// The toolkit stops waiting for such streams after the same delay.
-const STREAMS_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long output is read after the tool exits, unless set with [`Exec::stream_close_timeout`].
+const DEFAULT_STREAM_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Failure to run a tool.
 #[derive(thiserror::Error, Debug)]
@@ -103,17 +97,19 @@ pub enum ExecError {
     WroteStderr {
         /// The resolved path of the tool.
         tool: PathBuf,
+        /// How the process exited, which is a failure only if the exit code was ignored.
+        status: ExitStatus,
     },
 }
 
-/// The exit status and the whole output of a tool, returned by [`Exec::output`].
+/// The exit status and the output of a tool, returned by [`Exec::output`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
     /// How the process exited.
     pub status: ExitStatus,
-    /// Everything the process wrote to stdout, with invalid UTF-8 replaced by `U+FFFD`.
+    /// What the process wrote to stdout, with invalid UTF-8 replaced by `U+FFFD`.
     pub stdout: String,
-    /// Everything the process wrote to stderr, with invalid UTF-8 replaced by `U+FFFD`.
+    /// What the process wrote to stderr, with invalid UTF-8 replaced by `U+FFFD`.
     pub stderr: String,
 }
 
@@ -127,6 +123,12 @@ struct Listeners<'a> {
     on_line: Option<LineListener<'a>>,
 }
 
+/// An environment variable set for the tool.
+struct EnvVar {
+    key: OsString,
+    value: OsString,
+}
+
 /// Runs a tool, built by value like [`action_core::CommandBuilder`].
 ///
 /// The tool is a file name looked up in the directories of `PATH`, or a path to an executable
@@ -134,6 +136,8 @@ struct Listeners<'a> {
 /// A relative path is taken relative to the working directory.
 /// On Windows, a tool without an extension also matches files with an extension listed in
 /// `PATHEXT`, so `npm` runs `npm.cmd`.
+/// Rust starts such a script through `cmd.exe`, but it first tries the name with `.exe` appended,
+/// so a `deploy.cmd.exe` next to `deploy.cmd` runs instead.
 ///
 /// The process inherits the environment of the current process, with the variables set by
 /// [`Self::env`] added.
@@ -143,17 +147,30 @@ struct Listeners<'a> {
 /// `[command]<tool> <args>` before the tool starts.
 /// While it runs, its stdout is forwarded to stdout, and its stderr is forwarded to stdout as well,
 /// or to stderr when [`Self::fail_on_stderr`] is set.
+/// The output is forwarded as raw bytes, except to a Windows console, which only accepts UTF-8
+/// and gets each stream decoded with invalid UTF-8 replaced by `U+FFFD`.
 ///
-/// Dropping the future of [`Self::run`] or [`Self::output`] kills the process.
+/// Listeners run on the task that drives the process, so they must return promptly.
+///
+/// Dropping the future of [`Self::run`] or [`Self::output`] kills the tool, but not the processes
+/// the tool started.
+///
+/// On Windows, Tokio reads the output on a blocking thread that the
+/// [stream close timeout](Self::stream_close_timeout) cannot stop.
+/// When a process the tool started keeps a stream open past the timeout, that read continues
+/// until the process exits, which delays the shutdown of the Tokio runtime ([#34]).
+///
+/// [#34]: https://github.com/romnn/action-rs/issues/34
 pub struct Exec<'a> {
     tool: PathBuf,
     args: Vec<OsString>,
     current_dir: Option<PathBuf>,
-    env: HashMap<OsString, OsString>,
+    env: Vec<EnvVar>,
     input: Option<Vec<u8>>,
     silent: bool,
     ignore_return_code: bool,
     fail_on_stderr: bool,
+    stream_close_timeout: Duration,
     stdout: Listeners<'a>,
     stderr: Listeners<'a>,
 }
@@ -166,11 +183,12 @@ impl<'a> Exec<'a> {
             tool: PathBuf::from(tool.as_ref()),
             args: Vec::new(),
             current_dir: None,
-            env: HashMap::new(),
+            env: Vec::new(),
             input: None,
             silent: false,
             ignore_return_code: false,
             fail_on_stderr: false,
+            stream_close_timeout: DEFAULT_STREAM_CLOSE_TIMEOUT,
             stdout: Listeners::default(),
             stderr: Listeners::default(),
         }
@@ -198,33 +216,37 @@ impl<'a> Exec<'a> {
         self
     }
 
-    /// Sets an environment variable for the tool, replacing an earlier value for the same key.
+    /// Sets an environment variable for the tool.
     ///
+    /// Variables are set in the order of the calls, so a later value for the same key wins, with
+    /// keys compared as the platform does, ignoring case on Windows.
     /// The variable does not change where the tool is looked up, which only depends on the
     /// environment given to [`Self::run`] or [`Self::output`].
     #[must_use]
     pub fn env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
-        self.env
-            .insert(key.as_ref().to_os_string(), value.as_ref().to_os_string());
+        self.env.push(EnvVar {
+            key: key.as_ref().to_os_string(),
+            value: value.as_ref().to_os_string(),
+        });
         self
     }
 
-    /// Sets environment variables for the tool, as [`Self::env`] does for each.
+    /// Sets environment variables for the tool, as [`Self::env`] does for each in order.
     #[must_use]
     pub fn envs(
         mut self,
         vars: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
     ) -> Self {
-        self.env.extend(
-            vars.into_iter()
-                .map(|(key, value)| (key.as_ref().to_os_string(), value.as_ref().to_os_string())),
-        );
+        self.env.extend(vars.into_iter().map(|(key, value)| EnvVar {
+            key: key.as_ref().to_os_string(),
+            value: value.as_ref().to_os_string(),
+        }));
         self
     }
 
     /// Writes `input` to the stdin of the tool, and closes it after.
     ///
-    /// The tool may exit before reading all of it.
+    /// The tool may close its stdin or exit before reading all of it.
     #[must_use]
     pub fn input(mut self, input: impl Into<Vec<u8>>) -> Self {
         self.input = Some(input.into());
@@ -249,10 +271,21 @@ impl<'a> Exec<'a> {
 
     /// Fails with [`ExecError::WroteStderr`] when the tool writes anything to stderr.
     ///
-    /// A failing exit status takes precedence.
+    /// A failing exit status takes precedence, unless [`Self::ignore_return_code`] is set.
     #[must_use]
     pub fn fail_on_stderr(mut self) -> Self {
         self.fail_on_stderr = true;
+        self
+    }
+
+    /// Sets how long the output of the tool is still read after it exits, 10 seconds by default.
+    ///
+    /// A process the tool started, such as a daemon, can inherit its stdout or stderr and keep the
+    /// stream open after the tool exits.
+    /// Whatever arrives on a stream after this timeout is not read.
+    #[must_use]
+    pub fn stream_close_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_close_timeout = timeout;
         self
     }
 
@@ -278,7 +311,7 @@ impl<'a> Exec<'a> {
     /// Calls `listener` with each line the tool writes to stdout, as soon as the line is complete.
     ///
     /// Lines end at `\n`, which is removed along with a `\r` before it.
-    /// A last line without a line ending is passed when the tool exits.
+    /// A last line without a `\n` is passed as it is when the output ends.
     /// Invalid UTF-8 is replaced by `U+FFFD`.
     /// It replaces an earlier listener for stdout lines.
     #[must_use]
@@ -298,29 +331,18 @@ impl<'a> Exec<'a> {
     /// Runs the tool to completion, streaming its output, and returns how it exited.
     ///
     /// The tool is looked up with the `PATH` of `env`, and with its `PATHEXT` on Windows.
+    /// The output ends when the tool has exited and its streams are closed, or when the
+    /// [stream close timeout](Self::stream_close_timeout) has passed after it exited.
     ///
     /// # Errors
     ///
     /// Returns [`ExecError::Failed`] when the tool does not exit successfully, unless
-    /// [`Self::ignore_return_code`] is set, and [`ExecError::WroteStderr`] when it writes to stderr
-    /// while [`Self::fail_on_stderr`] is set.
+    /// [`Self::ignore_return_code`] is set.
+    /// Otherwise returns [`ExecError::WroteStderr`] when the tool wrote to stderr while
+    /// [`Self::fail_on_stderr`] is set.
     /// Fails before the tool starts with [`ExecError::NotFound`] when the tool cannot be located,
     /// and with [`ExecError::MissingWorkingDirectory`] when the working directory does not exist.
     pub async fn run(self, env: &impl env::Read) -> Result<ExitStatus, ExecError> {
-        let Output { status, .. } = self.execute(env, false).await?;
-        Ok(status)
-    }
-
-    /// Runs the tool to completion as [`Self::run`] does, and also returns its whole output.
-    ///
-    /// # Errors
-    ///
-    /// Fails as [`Self::run`] does.
-    pub async fn output(self, env: &impl env::Read) -> Result<Output, ExecError> {
-        self.execute(env, true).await
-    }
-
-    async fn execute(self, env: &impl env::Read, capture: bool) -> Result<Output, ExecError> {
         let Self {
             tool,
             args,
@@ -330,6 +352,7 @@ impl<'a> Exec<'a> {
             silent,
             ignore_return_code,
             fail_on_stderr,
+            stream_close_timeout,
             stdout,
             stderr,
         } = self;
@@ -345,8 +368,11 @@ impl<'a> Exec<'a> {
         };
 
         if !silent {
-            let line = format!("{}{EOL}", echo::command_line(&tool, &args));
-            Console::Stdout.write(line.as_bytes()).map_err(io_error)?;
+            let line = format!("{}{EOL}", command_line(&tool, &args));
+            console::Console::Stdout
+                .write(line.as_bytes())
+                .await
+                .map_err(io_error)?;
         }
         if let Some(dir) = &current_dir
             && !is_dir(dir).await
@@ -358,7 +384,6 @@ impl<'a> Exec<'a> {
         let mut command = tokio::process::Command::new(&tool);
         command
             .args(&args)
-            .envs(&vars)
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {
@@ -367,6 +392,9 @@ impl<'a> Exec<'a> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        for EnvVar { key, value } in &vars {
+            command.env(key, value);
+        }
         if let Some(dir) = &current_dir {
             command.current_dir(dir);
         }
@@ -377,174 +405,85 @@ impl<'a> Exec<'a> {
 
         // Transfer input and output until the process exits
         let stderr_console = if fail_on_stderr {
-            Console::Stderr
+            console::Console::Stderr
         } else {
-            Console::Stdout
+            console::Console::Stdout
         };
-        let mut stdout = Sink::new(stdout, (!silent).then_some(Console::Stdout), capture);
-        let mut stderr = Sink::new(stderr, (!silent).then_some(stderr_console), capture);
-        let status = communicate(&mut child, input, &mut stdout, &mut stderr)
-            .await
-            .map_err(io_error)?;
-        stdout.finish();
-        stderr.finish();
+        let mut stdout = pipes::Sink::new(stdout, (!silent).then_some(console::Console::Stdout));
+        let mut stderr = pipes::Sink::new(stderr, (!silent).then_some(stderr_console));
+        let status = pipes::communicate(
+            &mut child,
+            input,
+            &mut stdout,
+            &mut stderr,
+            stream_close_timeout,
+        )
+        .await
+        .map_err(io_error)?;
 
         // Judge the outcome
         if !status.success() && !ignore_return_code {
             return Err(ExecError::Failed { tool, status });
         }
-        if fail_on_stderr && stderr.received {
-            return Err(ExecError::WroteStderr { tool });
+        if fail_on_stderr && stderr.received() {
+            return Err(ExecError::WroteStderr { tool, status });
         }
+        Ok(status)
+    }
+
+    /// Runs the tool to completion as [`Self::run`] does, and also returns its output.
+    ///
+    /// The output holds what the tool wrote until its streams closed, or until the
+    /// [stream close timeout](Self::stream_close_timeout) passed after it exited.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::run`] does.
+    pub async fn output(self, env: &impl env::Read) -> Result<Output, ExecError> {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exec = self;
+        exec.stdout.on_chunk = Some(capture_into(&mut stdout, exec.stdout.on_chunk.take()));
+        exec.stderr.on_chunk = Some(capture_into(&mut stderr, exec.stderr.on_chunk.take()));
+        let status = exec.run(env).await?;
         Ok(Output {
             status,
-            stdout: stdout.into_captured(),
-            stderr: stderr.into_captured(),
+            stdout: decode(stdout),
+            stderr: decode(stderr),
         })
     }
+}
+
+/// Wraps `listener` in one that also appends each chunk to `buffer`.
+fn capture_into<'b>(
+    buffer: &'b mut Vec<u8>,
+    mut listener: Option<ChunkListener<'b>>,
+) -> ChunkListener<'b> {
+    Box::new(move |chunk| {
+        buffer.extend_from_slice(chunk);
+        if let Some(listener) = &mut listener {
+            listener(chunk);
+        }
+    })
+}
+
+fn decode(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
+/// Formats the command line as `[command]<tool> <args>`, for the log only.
+fn command_line(tool: &Path, args: &[OsString]) -> String {
+    let mut line = format!("[command]{}", tool.display());
+    for arg in args {
+        line.push(' ');
+        line.push_str(&arg.to_string_lossy());
+    }
+    line
 }
 
 async fn is_dir(path: &Path) -> bool {
     tokio::fs::metadata(path)
         .await
         .is_ok_and(|metadata| metadata.is_dir())
-}
-
-/// Writes the input of `child` and reads its output until it exits and its streams close.
-async fn communicate(
-    child: &mut Child,
-    input: Option<Vec<u8>>,
-    stdout: &mut Sink<'_>,
-    stderr: &mut Sink<'_>,
-) -> io::Result<ExitStatus> {
-    let stdin = child.stdin.take();
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let mut streams = std::pin::pin!(async {
-        tokio::try_join!(
-            write_input(stdin, input),
-            drain(stdout_pipe, stdout),
-            drain(stderr_pipe, stderr),
-        )
-    });
-
-    let exited = tokio::select! {
-        status = child.wait() => Some(status?),
-        streams = &mut streams => {
-            streams?;
-            None
-        }
-    };
-    match exited {
-        Some(status) => {
-            // Streams still open after the timeout are held by a descendant of the tool, and
-            // what it writes later is not part of the output.
-            if let Ok(streams) = tokio::time::timeout(STREAMS_CLOSE_TIMEOUT, &mut streams).await {
-                streams?;
-            }
-            Ok(status)
-        }
-        None => child.wait().await,
-    }
-}
-
-async fn write_input(stdin: Option<ChildStdin>, input: Option<Vec<u8>>) -> io::Result<()> {
-    let (Some(mut stdin), Some(input)) = (stdin, input) else {
-        return Ok(());
-    };
-    match stdin.write_all(&input).await {
-        // The tool closed its stdin, or exited, before reading all of the input.
-        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        result => result,
-    }
-}
-
-async fn drain(pipe: Option<impl AsyncRead + Unpin>, sink: &mut Sink<'_>) -> io::Result<()> {
-    let Some(mut pipe) = pipe else {
-        return Ok(());
-    };
-    let mut chunk = Vec::with_capacity(8 * 1024);
-    loop {
-        chunk.clear();
-        if pipe.read_buf(&mut chunk).await? == 0 {
-            return Ok(());
-        }
-        sink.write(&chunk)?;
-    }
-}
-
-/// A stream of the current process that output of the tool is forwarded to.
-#[derive(Debug, Clone, Copy)]
-enum Console {
-    Stdout,
-    Stderr,
-}
-
-impl Console {
-    /// Writes `bytes` and flushes them, so a partial line shows up in the log right away.
-    fn write(self, bytes: &[u8]) -> io::Result<()> {
-        match self {
-            Self::Stdout => {
-                let mut stdout = io::stdout().lock();
-                stdout.write_all(bytes)?;
-                stdout.flush()
-            }
-            Self::Stderr => {
-                let mut stderr = io::stderr().lock();
-                stderr.write_all(bytes)?;
-                stderr.flush()
-            }
-        }
-    }
-}
-
-/// Where the output on one stream of the tool goes.
-struct Sink<'a> {
-    listeners: Listeners<'a>,
-    console: Option<Console>,
-    lines: lines::LineBuffer,
-    captured: Option<Vec<u8>>,
-    received: bool,
-}
-
-impl<'a> Sink<'a> {
-    fn new(listeners: Listeners<'a>, console: Option<Console>, capture: bool) -> Self {
-        Self {
-            listeners,
-            console,
-            lines: lines::LineBuffer::default(),
-            captured: capture.then(Vec::new),
-            received: false,
-        }
-    }
-
-    fn write(&mut self, chunk: &[u8]) -> io::Result<()> {
-        self.received = true;
-        if let Some(on_chunk) = &mut self.listeners.on_chunk {
-            on_chunk(chunk);
-        }
-        if let Some(console) = self.console {
-            console.write(chunk)?;
-        }
-        if let Some(on_line) = &mut self.listeners.on_line {
-            self.lines.push(chunk, on_line);
-        }
-        if let Some(captured) = &mut self.captured {
-            captured.extend_from_slice(chunk);
-        }
-        Ok(())
-    }
-
-    /// Passes on the last line, which has no line ending.
-    fn finish(&mut self) {
-        if let Some(on_line) = &mut self.listeners.on_line {
-            self.lines.finish(on_line);
-        }
-    }
-
-    fn into_captured(self) -> String {
-        let captured = self.captured.unwrap_or_default();
-        String::from_utf8(captured)
-            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
-    }
 }
