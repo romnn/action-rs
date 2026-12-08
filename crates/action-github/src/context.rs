@@ -474,6 +474,8 @@ mod tests {
         sim_assert_eq!(context.run_id, Some(42));
     }
 
+    // Windows reports reading a directory as not found, which counts as a missing payload file.
+    #[cfg(unix)]
     #[test]
     fn from_env_rejects_an_unreadable_payload_file() {
         // A directory exists but cannot be read as a file.
