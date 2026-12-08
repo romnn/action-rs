@@ -84,7 +84,26 @@ cfg_select! {
         /// Whether the current process may execute the file, judged by its effective user and group.
         fn is_executable(path: &Path, _metadata: &Metadata, _extensions: &[OsString]) -> bool {
             use rustix::fs::{Access, AtFlags, CWD};
-            rustix::fs::accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+            may_execute(
+                rustix::fs::accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS),
+                || rustix::fs::access(path, Access::EXEC_OK),
+            )
+        }
+
+        /// Judges the effective-ID check, falling back to the real-ID check when the effective one
+        /// cannot run at all.
+        ///
+        /// `faccessat2` is missing before Linux 5.8 and refused by some container policies, and
+        /// then every candidate would look missing.
+        fn may_execute(
+            effective: rustix::io::Result<()>,
+            real: impl FnOnce() -> rustix::io::Result<()>,
+        ) -> bool {
+            match effective {
+                Ok(()) => true,
+                Err(rustix::io::Errno::ACCESS) => false,
+                Err(_) => real().is_ok(),
+            }
         }
     }
     _ => {
@@ -119,5 +138,20 @@ mod tests {
     #[test]
     fn has_no_path_extensions_without_pathext() {
         assert_eq!(path_extensions(&EnvMap::default()), Vec::<OsString>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn falls_back_only_when_the_effective_check_cannot_run() {
+        use super::may_execute;
+        use rustix::io::Errno;
+
+        // A denial by the effective IDs stands.
+        assert!(!may_execute(Err(Errno::ACCESS), || Ok(())));
+        // An unavailable check falls back to the real IDs.
+        assert!(may_execute(Err(Errno::PERM), || Ok(())));
+        assert!(may_execute(Err(Errno::NOSYS), || Ok(())));
+        assert!(!may_execute(Err(Errno::NOSYS), || Err(Errno::ACCESS)));
+        assert!(may_execute(Ok(()), || Err(Errno::ACCESS)));
     }
 }

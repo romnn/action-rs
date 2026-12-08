@@ -19,15 +19,14 @@ Lookup first returned the joined `PATH` candidate, which is relative when the `P
   The runner always drains the log, so this matters only for unusual redirection, and the `Exec` docs say so.
 - **Capture completeness depends only on the child's pipes:** output ends at end-of-file or at the post-exit deadline, 10 seconds by default as in the reference, configurable with `Exec::stream_close_timeout`.
 - **Lookup returns absolute paths**, resolving relative `PATH` entries against the process's current directory, where they were checked.
-  On Unix a candidate must be executable by the effective user, checked with `faccessat` and `AT_EACCESS`.
+  On Unix a candidate must be executable by the effective user, checked with `faccessat` and `AT_EACCESS`, or by the real user where that check cannot run, such as without `faccessat2`.
 - **Cancellation kills the direct child only.**
 
 ## Consequences
 
 Forwarding has one owner and no task that can outlive the call.
 Known gaps:
-- on Windows a descendant that keeps the pipes open past the deadline keeps a blocking read alive until it exits (#34);
-- lookup finds nothing where `faccessat2` is unavailable (#36).
+- on Windows a descendant that keeps the pipes open past the deadline keeps a blocking read alive until it exits (#34).
 
 Revisit forwarding only if actions need to run with a log reader that can stall.
 
