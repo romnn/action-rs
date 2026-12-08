@@ -18,37 +18,15 @@ pub struct Input<'a> {
 
 /// Returns the environment variable that holds input `name`.
 ///
-/// That is `name` with its ASCII letters uppercased and an `INPUT_` prefix, which a name already
-/// starting with exactly `INPUT_` does not get twice.
-#[cfg(not(target_family = "unix"))]
+/// The runner exposes an input as `INPUT_` followed by its name, with spaces replaced by `_` and
+/// letters uppercased.
+/// A name that already starts with exactly `INPUT_` does not get the prefix twice.
+/// Only ASCII letters are uppercased, and a name that is not valid UTF-8, which no manifest can
+/// declare, has its invalid bytes replaced.
 pub fn env_var_name(name: impl AsRef<OsStr>) -> OsString {
     let name = name.as_ref().to_string_lossy();
-    let out: OsString = if name.starts_with("INPUT_") {
-        name.to_string().into()
-    } else {
-        format!("INPUT_{name}").into()
-    };
-    out.to_ascii_uppercase()
-}
-
-/// Returns the environment variable that holds input `name`.
-///
-/// That is `name` with its ASCII letters uppercased and an `INPUT_` prefix, which a name already
-/// starting with exactly `INPUT_` does not get twice.
-#[cfg(target_family = "unix")]
-pub fn env_var_name(name: impl AsRef<OsStr>) -> OsString {
-    use std::os::unix::ffi::OsStrExt;
-    let name = name.as_ref();
-    let prefix: &OsStr = OsStr::new("INPUT_");
-    let mut out = OsString::from(prefix);
-    match name
-        .as_encoded_bytes()
-        .strip_prefix(prefix.as_encoded_bytes())
-    {
-        Some(rest) => out.push(OsStr::from_bytes(rest)),
-        None => out.push(name),
-    }
-    out.to_ascii_uppercase()
+    let name = name.strip_prefix("INPUT_").unwrap_or(&name);
+    format!("INPUT_{}", name.replace(' ', "_").to_ascii_uppercase()).into()
 }
 
 /// A type that input values can be parsed into.
@@ -205,6 +183,8 @@ mod tests {
             super::env_var_name("test-INPUT_SOME-INPUT"),
             "INPUT_TEST-INPUT_SOME-INPUT"
         );
+        sim_assert_eq!(super::env_var_name("some input"), "INPUT_SOME_INPUT");
+        sim_assert_eq!(super::env_var_name("INPUT_some input"), "INPUT_SOME_INPUT");
     }
 
     #[test]
