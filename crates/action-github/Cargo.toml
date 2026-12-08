@@ -29,9 +29,7 @@ exclude_features = ["default"]
 thiserror.workspace = true
 serde_json.workspace = true
 
-# A member-level path dependency rather than `workspace = true`, for the reason given beside
-# `action-derive` in the manifest of `action-core`.
-action-core = { path = "../action-core" }
+action-core.workspace = true
 
 [dev-dependencies]
 similar-asserts.workspace = true

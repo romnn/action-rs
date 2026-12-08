@@ -58,7 +58,8 @@ jobs:
       - name: Publish crates (dry-run)
         uses: romnn/publish-crates@main
         with:
-          # break circular dependency by using an older, working version
-          version: v0.0.22
+          # publish-crates is itself an action built on these crates, so a released version
+          # bootstraps new versions of either one.
+          version: v0.1.1
           dry-run: true
           resolve-versions: true

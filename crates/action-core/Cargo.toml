@@ -37,10 +37,7 @@ parking_lot.workspace = true
 
 uuid = { version = "1", features = ["v4"] }
 
-# A member-level path dependency rather than `workspace = true`: the pinned publish-crates release
-# writes the resolved version into this entry, where Cargo ignores it beside `workspace = true`,
-# so publishing would fail on the version-less path dependency.
-action-derive = { path = "../action-derive", optional = true }
+action-derive = { workspace = true, optional = true }
 
 [dev-dependencies]
 color-eyre.workspace = true
