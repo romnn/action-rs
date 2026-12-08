@@ -123,9 +123,13 @@ where
     }
 }
 
-/// Reads input values from an environment, treating an empty value as unset.
+/// Reads input values from an environment.
 pub trait GetInput {
-    /// Gets the raw value of an input.
+    /// Gets the value of an input with surrounding whitespace removed.
+    ///
+    /// Returns `None` when the input is unset, empty or only whitespace.
+    /// A value that is not valid Unicode is returned unchanged, since only Unicode text has
+    /// well-defined whitespace.
     fn get_input(&self, name: impl AsRef<OsStr>) -> Option<OsString>;
 }
 
@@ -134,8 +138,33 @@ where
     E: env::Read,
 {
     fn get_input(&self, name: impl AsRef<OsStr>) -> Option<OsString> {
-        self.get(env_var_name(name.as_ref())).and_then(not_empty)
+        let value = self.get(env_var_name(name.as_ref()))?;
+        let value = match value.to_str() {
+            Some(text) => OsString::from(text.trim()),
+            None => value,
+        };
+        not_empty(value)
     }
+}
+
+/// A required input that is missing or cannot be parsed.
+#[derive(thiserror::Error, Debug, PartialEq, Eq, Clone)]
+pub enum RequiredInputError<E> {
+    /// The input is unset, empty or only whitespace.
+    #[error("input required and not supplied: {}", .name.display())]
+    Missing {
+        /// The name of the input.
+        name: OsString,
+    },
+    /// The value of the input cannot be parsed.
+    #[error("invalid value for input {}", .name.display())]
+    Parse {
+        /// The name of the input.
+        name: OsString,
+        /// Why parsing failed.
+        #[source]
+        source: E,
+    },
 }
 
 /// Reads and parses input values from an environment.
@@ -143,10 +172,25 @@ pub trait ParseInput {
     /// Parse the value of an input.
     ///
     /// Attempts to parse as T if a value is present, other returns `Ok(None)`.
+    /// The value is read with [`GetInput::get_input`], so it is trimmed first.
     ///
     /// # Errors
     /// If the variable cannot be parsed.
     fn parse_input<T>(&self, name: impl AsRef<OsStr>) -> Result<Option<T>, <T as Parse>::Error>
+    where
+        T: Parse;
+
+    /// Parses the value of an input that must be set.
+    ///
+    /// The value is read with [`GetInput::get_input`], so it is trimmed first.
+    ///
+    /// # Errors
+    /// Returns [`RequiredInputError::Missing`] when the input is unset, empty or only whitespace,
+    /// and [`RequiredInputError::Parse`] when its value cannot be parsed as `T`.
+    fn parse_required_input<T>(
+        &self,
+        name: impl AsRef<OsStr>,
+    ) -> Result<T, RequiredInputError<<T as Parse>::Error>>
     where
         T: Parse;
 }
@@ -164,17 +208,37 @@ where
             None => Ok(None),
         }
     }
+
+    fn parse_required_input<T>(
+        &self,
+        name: impl AsRef<OsStr>,
+    ) -> Result<T, RequiredInputError<<T as Parse>::Error>>
+    where
+        T: Parse,
+    {
+        let name = name.as_ref();
+        let value = self
+            .get_input(name)
+            .ok_or_else(|| RequiredInputError::Missing {
+                name: name.to_os_string(),
+            })?;
+        T::parse(value).map_err(|source| RequiredInputError::Parse {
+            name: name.to_os_string(),
+            source,
+        })
+    }
 }
 
-/// Gets the values of an multiline input.
+/// Gets the lines of a multiline input, each trimmed, leaving out empty lines.
 ///
-/// # Errors
-/// If the environment variable is not present.
+/// Returns `None` when the input is unset, empty or only whitespace.
 pub fn get_multiline(env: &impl env::Read, name: impl AsRef<OsStr>) -> Option<Vec<String>> {
     let value = env.get_input(name)?;
     let lines = value
         .to_string_lossy()
         .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
         .map(ToOwned::to_owned)
         .collect();
     Some(lines)
@@ -182,7 +246,7 @@ pub fn get_multiline(env: &impl env::Read, name: impl AsRef<OsStr>) -> Option<Ve
 
 #[cfg(test)]
 mod tests {
-    use super::{GetInput, ParseInput, SetInput};
+    use super::{GetInput, ParseError, ParseInput, RequiredInputError, SetInput};
     use crate::env::{EnvMap, Read};
     use similar_asserts::assert_eq as sim_assert_eq;
 
@@ -212,7 +276,74 @@ mod tests {
         sim_assert_eq!(env.parse_input::<String>(input_name), Ok(None));
         env.set_input(input_name, "");
         sim_assert_eq!(env.parse_input::<String>(input_name), Ok(None));
-        env.set_input(input_name, " ");
-        sim_assert_eq!(env.parse_input::<String>(input_name), Ok(Some(" ".into())));
+        // A value of only whitespace is as good as unset.
+        env.set_input(input_name, " \n\t");
+        sim_assert_eq!(env.parse_input::<String>(input_name), Ok(None));
+    }
+
+    #[test]
+    fn get_multiline_trims_lines_and_skips_empty_ones() {
+        let env = EnvMap::default();
+        env.set_input("paths", "  a\n\n  b  \r\n \n");
+        sim_assert_eq!(
+            super::get_multiline(&env, "paths"),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+    }
+
+    #[test]
+    fn get_input_trims_whitespace() {
+        let env = EnvMap::default();
+        env.set_input("some-input", "  a value \n");
+        sim_assert_eq!(env.get_input("some-input"), Some("a value".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_input_keeps_a_non_unicode_value() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let value = std::ffi::OsString::from_vec(b" \xff ".to_vec());
+        let env = EnvMap::default();
+        env.set_input("some-input", &value);
+        sim_assert_eq!(env.get_input("some-input"), Some(value));
+    }
+
+    #[test]
+    fn parse_required_input() {
+        let env = EnvMap::default();
+
+        // Missing, then only whitespace
+        let missing = Err(RequiredInputError::Missing {
+            name: "count".into(),
+        });
+        sim_assert_eq!(env.parse_required_input::<usize>("count"), missing);
+        env.set_input("count", " ");
+        sim_assert_eq!(env.parse_required_input::<usize>("count"), missing);
+
+        // Present and valid after trimming
+        env.set_input("count", " 3\n");
+        sim_assert_eq!(env.parse_required_input::<usize>("count"), Ok(3));
+
+        // Present but invalid, reporting the input name and the parse error as its source
+        env.set_input("count", "three");
+        let err = env
+            .parse_required_input::<usize>("count")
+            .expect_err("invalid count");
+        sim_assert_eq!(err.to_string(), "invalid value for input count");
+        assert!(matches!(
+            err,
+            RequiredInputError::Parse {
+                source: ParseError::Int { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn missing_required_input_message() {
+        let err = RequiredInputError::<ParseError>::Missing {
+            name: "token".into(),
+        };
+        sim_assert_eq!(err.to_string(), "input required and not supplied: token");
     }
 }

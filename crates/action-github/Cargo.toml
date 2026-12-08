@@ -26,6 +26,16 @@ default = []
 exclude_features = ["default"]
 
 [dependencies]
+thiserror.workspace = true
+serde_json.workspace = true
+
+# A member-level path dependency rather than `workspace = true`, for the reason given beside
+# `action-derive` in the manifest of `action-core`.
+action-core = { path = "../action-core" }
+
+[dev-dependencies]
+similar-asserts.workspace = true
+uuid = { version = "1", features = ["v4"] }
 
 [lints]
 workspace = true

@@ -227,7 +227,8 @@ fn input_impl_methods(manifest: &Manifest) -> TokenStream {
         .map(|name| {
             let fn_name = ident::accessor(name);
             let doc = format!(
-                "Parses the `{name}` input as `T`, or returns `Ok(None)` when it is unset or empty."
+                "Parses the trimmed `{name}` input as `T`, or returns `Ok(None)` when it is unset \
+                 or blank."
             );
             quote! {
                 #[doc = #doc]

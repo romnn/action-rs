@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **`set_output` sets an output of the step**, through the file `GITHUB_OUTPUT` names or the
+  legacy `set-output` command.
+- **Breaking: inputs are trimmed of surrounding whitespace**, as `getInput` of `@actions/core`
+  does by default, so an input of only whitespace reads as unset.
+- **Breaking: `input::get_multiline` trims each line and leaves out empty lines**, as
+  `getMultilineInput` of `@actions/core` does.
+- **`ParseInput::parse_required_input` parses an input that must be set**, returning
+  `RequiredInputError::Missing` when it is not.
+- **`summary::Summary` builds a job summary** from headings, lists, tables, code blocks, images
+  and other elements, and writes it to the file `GITHUB_STEP_SUMMARY` names, while
+  `summary::clear` empties that file.
+  The width and height of `summary::ImageOptions` are public.
+- **`action_github::context::Context` reads the context of a workflow run**: its event payload,
+  ref, run numbers and API URLs, and the repository and issue number it is about.
+- **Breaking: the placeholder `add` function of `action-github` is removed.**
 - **Breaking: the `Action` derive names an input's function in `snake_case` and its variant in
   `UpperCamelCase`, keeping keywords as raw identifiers**, so `registryToken` becomes
   `registry_token()`, `HTTP-token` becomes `HttpToken`, and `type` becomes `r#type()` instead of

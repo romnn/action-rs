@@ -1,13 +1,17 @@
 //! Toolkit for writing GitHub Actions in Rust: inputs, logging, annotations and workflow commands.
 //!
 //! It follows the `@actions/core` package of the JavaScript toolkit, without covering all of it.
-//! Commands go to stdout, or to the files the runner names in `GITHUB_ENV`, `GITHUB_PATH` and
-//! `GITHUB_STATE` when it provides them.
+//! Commands go to stdout, or to the files the runner names in `GITHUB_ENV`, `GITHUB_OUTPUT`,
+//! `GITHUB_PATH` and `GITHUB_STATE` when it provides them.
+//! A job summary goes to the file `GITHUB_STEP_SUMMARY` names.
 
 pub mod env;
 pub mod input;
 pub mod summary;
 pub mod utils;
+
+#[cfg(test)]
+mod test_support;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -84,6 +88,36 @@ pub fn export_var(
 
     issue(
         &CommandBuilder::new("set-env", value)
+            .property("name", name.as_ref())
+            .build(),
+    );
+    Ok(())
+}
+
+/// Sets an output of the step, which later steps read as `steps.<id>.outputs.<name>`.
+///
+/// The output is appended to the file `GITHUB_OUTPUT` names in `env`, or issued as the legacy
+/// `set-output` command when the runner provides no such file.
+///
+/// # Errors
+/// If the value contains the generated delimiter, or appending to the file fails.
+pub fn set_output(
+    env: &impl env::Read,
+    name: impl AsRef<str>,
+    value: impl Into<String>,
+) -> Result<(), CommandError> {
+    let value = value.into();
+    if let Some(path) = env.get("GITHUB_OUTPUT") {
+        let message = prepare_kv_message(name.as_ref(), &value)?;
+        append_line(path, &message).map_err(FileCommandError::from)?;
+        return Ok(());
+    }
+
+    // The runner only reads a command at the start of a line, and earlier output may have left
+    // the line unfinished.
+    println!();
+    issue(
+        &CommandBuilder::new("set-output", value)
             .property("name", name.as_ref())
             .build(),
     );
@@ -562,41 +596,12 @@ pub async fn group<T>(name: impl Into<String>, fut: impl std::future::Future<Out
 mod tests {
     use super::CommandBuilder;
     use crate::env::EnvMap;
+    use crate::test_support::TempFile;
     use similar_asserts::assert_eq as sim_assert_eq;
-    use std::path::{Path, PathBuf};
-
-    /// An empty file, as the runner creates for each file command, removed when dropped.
-    struct CommandFile(PathBuf);
-
-    impl CommandFile {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("action-core-{}", uuid::Uuid::new_v4()));
-            std::fs::write(&path, "").expect("create command file");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-
-        fn contents(&self) -> String {
-            std::fs::read_to_string(&self.0).expect("read command file")
-        }
-    }
-
-    impl Drop for CommandFile {
-        fn drop(&mut self) {
-            let removed = std::fs::remove_file(&self.0);
-            // A second panic while a failed test unwinds would abort and hide its message.
-            if !std::thread::panicking() {
-                removed.expect("remove command file");
-            }
-        }
-    }
 
     #[test]
     fn export_var_appends_to_the_env_file() {
-        let file = CommandFile::new();
+        let file = TempFile::new("");
         let env = EnvMap::from_iter([("GITHUB_ENV", file.path())]);
         super::export_var(&env, "NAME", "value").expect("export variable");
 
@@ -614,10 +619,29 @@ mod tests {
     }
 
     #[test]
+    fn set_output_appends_to_the_output_file() {
+        let file = TempFile::new("");
+        let env = EnvMap::from_iter([("GITHUB_OUTPUT", file.path())]);
+        super::set_output(&env, "digest", "sha256:abc\nsecond line").expect("set output");
+
+        // A heredoc record keeps a multiline value intact.
+        let contents = file.contents();
+        assert!(contents.ends_with('\n'), "{contents:?}");
+        let mut lines = contents.lines();
+        let delimiter = lines
+            .next()
+            .and_then(|line| line.strip_prefix("digest<<"))
+            .expect("record header");
+        sim_assert_eq!(lines.next(), Some("sha256:abc"));
+        sim_assert_eq!(lines.next(), Some("second line"));
+        sim_assert_eq!(lines.next(), Some(delimiter));
+        sim_assert_eq!(lines.next(), None);
+    }
+
+    #[test]
     fn add_path_appends_to_the_path_file() {
         // An earlier call in the same step may already have added an entry, which must survive.
-        let file = CommandFile::new();
-        std::fs::write(file.path(), "/opt/earlier/bin\n").expect("seed command file");
+        let file = TempFile::new("/opt/earlier/bin\n");
         let env = EnvMap::from_iter([("GITHUB_PATH", file.path())]);
         super::add_path(&env, "/opt/tool/bin").expect("add path");
         sim_assert_eq!(file.contents(), "/opt/earlier/bin\n/opt/tool/bin\n");
@@ -626,7 +650,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn add_path_rejects_the_path_separator() {
-        let file = CommandFile::new();
+        let file = TempFile::new("");
         let env = EnvMap::from_iter([("GITHUB_PATH", file.path())]);
         let result = super::add_path(&env, "/opt/a:/opt/b");
         assert!(matches!(result, Err(super::AddPathError::Join(_))));

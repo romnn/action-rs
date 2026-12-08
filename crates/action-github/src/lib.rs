@@ -1,20 +1,6 @@
 //! Port of the `@actions/github` package of the GitHub Actions toolkit.
 //!
-//! Not implemented yet.
+//! It covers the [`context`] of the workflow run.
+//! The authenticated API client is not implemented yet.
 
-#[doc(hidden)]
-#[must_use]
-pub fn add(left: usize, right: usize) -> usize {
-    left + right
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub mod context;
