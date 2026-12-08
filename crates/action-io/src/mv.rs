@@ -1,5 +1,8 @@
-use crate::{Error, entry_metadata, file_name, metadata, mkdir_p, parent, platform, rm_rf};
-use std::io;
+use crate::{
+    Error, entry_metadata, file_name, link_reaches, metadata, mkdir_p, parent, plain_spelling,
+    platform, reaches_into, rm_rf,
+};
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
 /// What [`mv`] does when its destination already exists.
@@ -15,30 +18,39 @@ pub enum ExistingDestination {
 
 /// Moves the file or directory `source` to `dest`.
 ///
-/// `dest` is followed when it is a link, as in `@actions/io`.
+/// `dest` is followed when it is a link to a directory, and the source moves into that directory.
+/// That is this port's choice, made so that `link` and `link/` behave alike: with `force`,
+/// `@actions/io` replaces such a link instead.
 /// When `dest` is an existing directory, the source moves into it under its own name.
-/// Otherwise `dest` is the new path of the source, and its missing parents are created.
+/// Otherwise `dest` is the new path of the source, and its missing parents are created, unless
+/// that would create a directory inside the source.
 /// An existing destination, a dangling link included, is replaced or kept as `existing` says.
 ///
 /// The move is a rename, which replaces an existing file or link in one step, and fails when
 /// `dest` is on another file system than `source`.
-/// Only when a directory is in the way of the rename, or the source is a directory that cannot
-/// replace a file, is the destination removed first and the rename tried again.
-/// That happens only once the source is known to exist on the same file system, and neither one
-/// holds the other.
+/// Only when the rename fails because a directory is in the way, or because a directory is to
+/// replace a file, is the destination removed and the rename tried again, as `force` does in
+/// `@actions/io`, and only when it is no mounted file system and neither path holds the other.
+/// A link spelled as a directory, such as `link/`, is no directory here, so the rename error
+/// stands.
 /// Moving a file onto itself or onto another name for it does what the rename does: nothing, or
 /// a change of case, and a hard link keeps both names.
 ///
-/// A failed move always leaves `source` where it was.
+/// A failed move always leaves a `source` that does not alias the destination where it was.
 /// A destination directory that was being replaced may then be partly or wholly removed.
+/// The crate docs list the aliases this does not cover.
 ///
 /// # Errors
 ///
 /// - [`Error::SourceWithoutName`] when `source` ends in `.`, `..` or a root, as in `src/.`.
 /// - [`Error::DestinationExists`] when the destination exists and must be kept.
-/// - [`Error::SameFile`] when `source` is a link to the destination, which the move would lose.
+/// - [`Error::IntoItself`] when `source` is a directory and creating the parents of the
+///   destination would create a directory inside it.
+/// - [`Error::SameFile`] when `source` is a link that leads to the destination, which the move
+///   would break.
 /// - [`Error::Move`] when the rename fails, for example because `source` does not exist, the
-///   destination is on another file system, or one of the two holds the other.
+///   destination is on another file system or is a file a directory would replace, or one of the
+///   two holds the other.
 /// - Another variant naming the operation and path when reading metadata, creating the parents of
 ///   the destination or removing a directory in the way fails.
 pub async fn mv(
@@ -52,6 +64,8 @@ pub async fn mv(
             path: source.to_path_buf(),
         });
     };
+    let plain_source = plain(source);
+    let source_entry = entry_metadata(&plain_source).await?;
     let dest = if metadata(dest).await?.is_some_and(|dest| dest.is_dir()) {
         dest.join(name)
     } else {
@@ -63,15 +77,24 @@ pub async fn mv(
         (Some(_), ExistingDestination::Fail) => {
             return Err(Error::DestinationExists { path: dest });
         }
-        (None, _) => mkdir_p(parent(&dest)).await?,
         (Some(_), ExistingDestination::Replace) => {}
+        (None, _) => {
+            // Check before creating the parents, which could otherwise land inside the source.
+            if source_entry.as_ref().is_some_and(Metadata::is_dir)
+                && reaches_into(&dest, &canonical(source).await?).await?
+            {
+                return Err(Error::IntoItself {
+                    from: source.to_path_buf(),
+                    to: dest,
+                });
+            }
+            mkdir_p(parent(&dest)).await?;
+        }
     }
-    // Replacing a file with a link to it would leave the link pointing at nothing.
-    if dest_entry.is_some_and(|dest| !dest.is_symlink())
-        && platform::is_same_file(source, &dest).await
-        && entry_metadata(source)
-            .await?
-            .is_some_and(|source| source.is_symlink())
+    // A link that leads to the destination would be left pointing at itself or at nothing.
+    if source_entry.as_ref().is_some_and(Metadata::is_symlink)
+        && dest_entry.is_some()
+        && link_reaches(&plain_source, &dest).await?
     {
         return Err(Error::SameFile {
             from: source.to_path_buf(),
@@ -88,23 +111,37 @@ pub async fn mv(
         source: err,
     };
 
-    // Only a directory on either side of a collision can be removed out of the way.
-    let (Some(from), Some(to)) = (entry_metadata(source).await?, entry_metadata(&dest).await?)
-    else {
-        return Err(move_error(err));
+    // Only a directory the rename cannot replace, or a file a directory is to replace, is removed
+    // out of the way, as `force` does upstream, and only when it is no mounted file system and
+    // neither path holds the other.
+    // Entries are classified without following links, so `link/` never counts as a directory.
+    let in_the_way = entry_metadata(&plain(&dest)).await?;
+    let source_is_dir = source_entry.as_ref().is_some_and(Metadata::is_dir);
+    let replaceable = match &in_the_way {
+        Some(dest) if dest.is_dir() => platform::is_directory_collision(&err),
+        Some(dest) if dest.is_file() => {
+            source_is_dir
+                && (platform::is_directory_collision(&err)
+                    || err.kind() == std::io::ErrorKind::NotADirectory)
+        }
+        _ => false,
     };
-    if existing == ExistingDestination::Fail
-        || !(from.is_dir() || to.is_dir())
-        || err.kind() == io::ErrorKind::CrossesDevices
-    {
+    if existing == ExistingDestination::Fail || !replaceable {
         return Err(move_error(err));
     }
+    let is_mount_point =
+        platform::is_mount_point(&dest)
+            .await
+            .map_err(|source| Error::Metadata {
+                path: dest.clone(),
+                source,
+            })?;
     let Some(dest_name) = dest.file_name() else {
         return Err(move_error(err));
     };
-    let from = canonical_parent(source).await?.join(name);
-    let to = canonical_parent(&dest).await?.join(dest_name);
-    if from.starts_with(&to) || to.starts_with(&from) {
+    let from = canonical(parent(source)).await?.join(name);
+    let to = canonical(parent(&dest)).await?.join(dest_name);
+    if is_mount_point || from.starts_with(&to) || to.starts_with(&from) {
         return Err(move_error(err));
     }
 
@@ -112,13 +149,17 @@ pub async fn mv(
     tokio::fs::rename(source, &dest).await.map_err(move_error)
 }
 
-/// Returns the canonical path of the directory `path` is in.
-async fn canonical_parent(path: &Path) -> Result<PathBuf, Error> {
-    let directory = parent(path);
-    tokio::fs::canonicalize(directory)
+/// Returns `path` without a trailing separator or `.`, naming the entry itself.
+fn plain(path: &Path) -> PathBuf {
+    plain_spelling(path).unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Returns the canonical form of the existing `path`.
+async fn canonical(path: &Path) -> Result<PathBuf, Error> {
+    tokio::fs::canonicalize(path)
         .await
         .map_err(|source| Error::Metadata {
-            path: directory.to_path_buf(),
+            path: path.to_path_buf(),
             source,
         })
 }
@@ -290,24 +331,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replaces_a_file_with_a_directory_and_a_directory_with_a_file() {
+    async fn replaces_a_file_with_a_directory() {
         let temp = TempDir::new();
-
-        // A directory replaces a file.
         let dir = temp.path().join("dir");
         let file = temp.path().join("file.txt");
         write(&dir.join("inner.txt"), "inner");
-        write(&file, "old");
+        write(&file, "replaced");
+
+        // A directory replaces a file, as `force` does upstream.
         mv(&dir, &file, ExistingDestination::Replace)
             .await
-            .expect("move directory onto file");
+            .expect("replace a file with a directory");
         assert_eq!(read(&file.join("inner.txt")), "inner");
+        assert!(!dir.exists(), "the source is moved");
+    }
 
-        // A file replaces a non-empty directory in its way inside the named directory.
+    #[tokio::test]
+    async fn replaces_a_directory_with_a_file() {
+        let temp = TempDir::new();
         let source = temp.path().join("source.txt");
         let target = temp.path().join("target");
         write(&source, "new");
         write(&target.join("source.txt").join("old.txt"), "old");
+
+        // A non-empty directory in the way inside the named directory is removed first.
         mv(&source, &target, ExistingDestination::Replace)
             .await
             .expect("move file onto directory");
@@ -347,5 +394,25 @@ mod tests {
             "unexpected result {result:?}"
         );
         assert_eq!(read(&source.join("a").join("kept.txt")), "kept");
+    }
+
+    #[tokio::test]
+    async fn creates_nothing_inside_the_source_for_a_move_into_itself() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source");
+        write(&source.join("file.txt"), "contents");
+
+        let result = mv(
+            &source,
+            source.join("new").join("child"),
+            ExistingDestination::Replace,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(Error::IntoItself { .. })),
+            "unexpected result {result:?}"
+        );
+        assert!(!source.join("new").exists());
+        assert_eq!(read(&source.join("file.txt")), "contents");
     }
 }

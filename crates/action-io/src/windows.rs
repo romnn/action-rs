@@ -4,7 +4,7 @@ use action_core::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::FileType;
 use std::io;
-use std::os::windows::fs::FileTypeExt as _;
+use std::os::windows::fs::{FileTypeExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,6 +17,15 @@ const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(300);
 
 /// The Windows error for a file another process holds open without sharing it.
 const ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// The access right to read the attributes of a file, its index included.
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+
+/// Opens a directory as well as a file.
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+/// Opens a link itself rather than its target.
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Removes the file, symbolic link, junction or directory tree `path`, never following a link.
 ///
@@ -47,15 +56,22 @@ pub(crate) async fn remove(path: &Path) -> io::Result<()> {
     .map_err(io::Error::other)?
 }
 
+/// Removes `path` once, after checking that a spelling with a trailing separator or `.`
+/// resolves, which is retried like the removal itself.
 fn remove_once(path: &Path) -> io::Result<()> {
-    let file_type = std::fs::symlink_metadata(path)?.file_type();
+    let plain = crate::plain_spelling(path);
+    if plain.is_some() {
+        std::fs::symlink_metadata(path)?;
+    }
+    let entry = plain.as_deref().unwrap_or(path);
+    let file_type = std::fs::symlink_metadata(entry)?.file_type();
     if file_type.is_dir() {
-        std::fs::remove_dir_all(path)
+        std::fs::remove_dir_all(entry)
     } else if file_type.is_symlink_dir() {
         // A link to a directory, a junction included, is removed like an empty directory.
-        std::fs::remove_dir(path)
+        std::fs::remove_dir(entry)
     } else {
-        std::fs::remove_file(path)
+        std::fs::remove_file(entry)
     }
 }
 
@@ -72,22 +88,67 @@ pub(crate) async fn copy_link(from: &Path, to: &Path, file_type: FileType) -> io
             return std::os::windows::fs::symlink_file(std::fs::read_link(&from)?, &to);
         }
         // The standard library reports junctions and directory symbolic links alike, while
-        // `get_target` reads the reparse point itself and only succeeds for a junction.
+        // `get_target` reads the reparse point itself.
+        // It reports another kind of link with an error of its own, without an OS error code,
+        // and any OS error means the kind is unknown, so no link is created.
         match junction::get_target(&from) {
             Ok(target) => junction::create(target, &to),
-            Err(_) => std::os::windows::fs::symlink_dir(std::fs::read_link(&from)?, &to),
+            Err(err) if err.raw_os_error().is_none() => {
+                std::os::windows::fs::symlink_dir(std::fs::read_link(&from)?, &to)
+            }
+            Err(err) => Err(err),
         }
     })
     .await
     .map_err(io::Error::other)?
 }
 
-/// Whether `a` and `b` are the same existing file, through links and hard links alike.
-pub(crate) async fn is_same_file(a: &Path, b: &Path) -> bool {
+/// Whether `a` and `b` are the same file, following links, by their volume and file index.
+pub(crate) async fn is_same_file(a: &Path, b: &Path) -> io::Result<bool> {
     let (a, b) = (a.to_path_buf(), b.to_path_buf());
     tokio::task::spawn_blocking(move || same_file::is_same_file(a, b))
         .await
-        .is_ok_and(|same| same.unwrap_or(false))
+        .map_err(io::Error::other)?
+}
+
+/// Whether `a` and `b` are the same entry, comparing a link itself rather than its target.
+pub(crate) async fn is_same_entry(a: &Path, b: &Path) -> io::Result<bool> {
+    let (a, b) = (a.to_path_buf(), b.to_path_buf());
+    tokio::task::spawn_blocking(move || Ok(open_entry(&a)? == open_entry(&b)?))
+        .await
+        .map_err(io::Error::other)?
+}
+
+/// Opens the entry `path` itself, a link or a directory included, for its file index.
+fn open_entry(path: &Path) -> io::Result<same_file::Handle> {
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    same_file::Handle::from_file(file)
+}
+
+/// Whether the directory `path` is the root of a mounted file system, which never holds on
+/// Windows.
+///
+/// A volume mounted in a folder is a reparse point, which `symlink_metadata` reports as a link,
+/// so it is never treated as a directory in the way of a move.
+#[expect(
+    clippy::unused_async,
+    reason = "the Unix version, with the same signature, reads metadata"
+)]
+pub(crate) async fn is_mount_point(_path: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// Whether the error of a rename says that the destination is a directory it cannot replace.
+pub(crate) fn is_directory_collision(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::DirectoryNotEmpty
+            | io::ErrorKind::AlreadyExists
+    )
 }
 
 /// Whether `tool` is rooted, like `\tool`, `\\server\share\tool`, `C:tool` or `C:\tool`, with
@@ -160,6 +221,8 @@ async fn is_file(path: &Path) -> bool {
 ///
 /// An entry spelled exactly like `path` wins, as in a case-sensitive directory only that entry
 /// can be the file that was found.
+/// Names are matched in ASCII case only, so a name differing in another letter's case, such as
+/// `Ä` and `ä`, keeps the spelling of `path`.
 async fn spelled_on_disk(path: &Path) -> PathBuf {
     let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
         return path.to_path_buf();
@@ -191,9 +254,9 @@ pub(crate) fn create_executable(dir: &Path, name: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::is_rooted;
+    use super::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, is_rooted};
     use crate::test_support::{TempDir, read, write};
-    use crate::{CopyOptions, ExistingFile, IntoDirectory, cp, find_in_path, rm_rf};
+    use crate::{CopyOptions, Error, ExistingFile, IntoDirectory, cp, find_in_path, rm_rf};
     use action_core::env::EnvMap;
     use std::ffi::OsStr;
     use std::os::windows::fs::{FileTypeExt as _, OpenOptionsExt as _, symlink_dir, symlink_file};
@@ -287,8 +350,13 @@ mod tests {
         write(&source.join("dir").join("file.txt"), "contents");
         junction::create(source.join("dir"), source.join("link")).expect("create junction");
 
-        // The second copy replaces the junction the first one made.
         cp(&source, &dest, RECURSIVE).await.expect("copy tree");
+
+        // Point the copied junction elsewhere, so the second copy must replace it.
+        let other = temp.path().join("other");
+        write(&other.join("other.txt"), "other");
+        std::fs::remove_dir(dest.join("link")).expect("remove copied junction");
+        junction::create(&other, dest.join("link")).expect("create other junction");
         let contents = CopyOptions {
             into_directory: IntoDirectory::Contents,
             ..RECURSIVE
@@ -413,5 +481,66 @@ mod tests {
             .expect("remove directory with a read-only file");
         assert!(!file.exists());
         assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn fails_when_the_identity_of_a_file_cannot_be_read() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source.txt");
+        let dest = temp.path().join("dest.txt");
+        write(&source, "new");
+        write(&dest, "old");
+
+        // A handle that shares nothing keeps the identity check from opening the destination,
+        // which must not count as a different file.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&dest)
+            .expect("open file without sharing");
+        let result = cp(&source, &dest, CopyOptions::default()).await;
+        drop(held);
+        assert!(
+            matches!(result, Err(Error::Metadata { .. })),
+            "unexpected result {result:?}"
+        );
+        assert_eq!(read(&dest), "old");
+    }
+
+    #[tokio::test]
+    async fn creates_no_link_when_a_junction_cannot_be_read() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source");
+        let dest = temp.path().join("dest");
+        write(&source.join("dir").join("file.txt"), "contents");
+        junction::create(source.join("dir"), source.join("link")).expect("create junction");
+
+        // A handle on the junction itself keeps the junction probe, which shares nothing, from
+        // opening it, which must not turn the junction into a symbolic link.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(source.join("link"))
+            .expect("open junction");
+        let result = cp(&source, &dest, RECURSIVE).await;
+        drop(held);
+        assert!(
+            matches!(result, Err(Error::Copy { .. })),
+            "unexpected result {result:?}"
+        );
+        assert!(dest.join("link").symlink_metadata().is_err());
+    }
+
+    #[tokio::test]
+    async fn keeps_the_probed_spelling_beyond_ascii_case() {
+        let temp = TempDir::new();
+        write(&temp.path().join("äpp.exe"), "");
+        let env = env_with_path(temp.path(), ".EXE");
+
+        // NTFS finds `äpp.exe` for `Äpp.EXE`, but only ASCII case is matched to the directory.
+        assert_eq!(
+            find_in_path(&env, "Äpp").await,
+            vec![temp.path().join("Äpp.EXE")]
+        );
     }
 }

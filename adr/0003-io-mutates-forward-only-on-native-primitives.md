@@ -16,20 +16,26 @@ Each of those steps is itself non-atomic and depends on how a path is spelled, s
 Every operation goes forward only, using the primitive whose atomicity the OS already provides.
 There are no temporary names, no staging and no rollback.
 
-- **Guarantee:** a failed `cp` or `mv` never loses or changes the source.
+- **Guarantee:** a failed `cp` or `mv` never loses or changes a source that does not alias the destination.
   A destination being replaced may be partly written or removed, as with `cp`, `mv -f` and upstream.
+  Three aliases are known limits, which upstream has too: a case-only alias on a case-insensitive volume, a hard link from the destination into the source, and a source link whose target lies in the directory being replaced.
 - **`mv`** renames first.
-  Only when a directory is on either side of the collision, `Replace` was chosen, the move stays on one device and neither path contains the other, does it remove the destination and rename again.
-  Every error from `mv` means the source is still at its path.
-- **`cp`** checks `Skip` with `symlink_metadata`, refuses a file onto itself and a tree into itself, and then copies natively.
+  Only when the rename fails because the destination is a directory it cannot replace (`EEXIST`, `ENOTEMPTY` or `EISDIR` on Unix), `Replace` was chosen, the directory is no mount point and neither path contains the other, does it remove the destination and rename again.
+  A directory also replaces a file this way, as upstream's `force` does; a link spelled as a directory, such as `link/`, is classified as the link and never takes this path.
+  Parent directories of a destination are only created once that cannot create a directory inside the source.
+  Every error from `mv` means a source that does not alias the destination is still at its path.
+- **`cp`** checks `Skip` with `symlink_metadata`, refuses a file onto itself and a tree into itself before creating any directory, and then copies natively.
   A merge keeps the modes of existing directories.
-- **Links:** a destination the caller names is followed, so `link` and `link/` behave alike, as upstream and GNU `cp`/`mv` do.
-  Links found inside a destination tree are never followed.
-  A link replaces a file or link by removing it and creating the new link at its final name, and never replaces a real directory.
-- **`rm_rf`** first requires the path to resolve as written, so `file/` stays an error, and then removes it by its plain name, so `link/` removes the link and not its target.
+- **Links:** a destination the caller names is followed, so `link` and `link/` behave alike, as GNU `cp`/`mv` do.
+  For `cp` that matches upstream; for `mv` it is this port's decision, as upstream with `force` replaces a plain destination link.
+  Links found inside a destination tree are never followed, neither for a directory nor for a file of the tree.
+  A link replaces a file or link by removing it and creating the new link at its final name, and never replaces a real directory, itself, or an entry its chain of links leads through.
+- **`rm_rf`** requires a path spelled with a trailing separator or `.` to resolve as written, so `file/` stays an error, and then removes it by its plain name, so `link/` removes the link and not its target.
 - **Identity** is `(device, inode)` from `stat` on Unix, which never opens a file, and `same-file` on Windows, which compares file indices.
+  A failed identity lookup is an error, never "a different file".
 - **Windows:** junctions stay junctions and directory symlinks stay symlinks.
-  Removal retries a sharing violation after 300, 600 and 900 ms, as Node does.
+  A junction whose kind cannot be read is an error, never copied as another kind.
+  Removal, including its first lookup, retries a sharing violation after 300, 600 and 900 ms, as Node does.
 - **Concurrent callers are out of scope:** `Skip`, `Fail` and the identity check are check-then-act, as upstream.
 
 ## Consequences

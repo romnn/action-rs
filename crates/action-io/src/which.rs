@@ -54,8 +54,9 @@ pub async fn which(env: &impl env::Read, tool: impl AsRef<Path>) -> Result<PathB
 /// Like `@actions/io`, the check that a file is executable is a best-effort guess, not the
 /// operating system's verdict.
 /// On Windows, a file is executable when its extension is listed in `PATHEXT`, ignoring case, and
-/// each extension of `PATHEXT` is also tried appended to `tool`, returning the file name as it is
-/// spelled on disk.
+/// each extension of `PATHEXT` is also tried appended to `tool`.
+/// The file name is then returned as it is spelled on disk when the two differ only in ASCII
+/// case, and as probed otherwise, such as for `Äpp.EXE` found as `äpp.exe`.
 /// On other platforms, a file is executable when its mode lets anybody execute it, or its owner or
 /// group when that is the current user or the current primary group.
 /// So a file of mode `0601` owned by the current user counts, though the system denies it to its

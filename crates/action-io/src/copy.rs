@@ -1,7 +1,10 @@
-use crate::{Error, entry_metadata, file_name, metadata, mkdir_p, parent, platform, rm_rf};
+use crate::{
+    Error, entry_metadata, file_name, is_same_entry, is_same_file, link_reaches, metadata, mkdir_p,
+    parent, platform, reaches_into, rm_rf,
+};
 use std::fs::{FileType, Metadata};
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 /// Options of [`cp`].
 ///
@@ -59,11 +62,15 @@ pub enum IntoDirectory {
 /// When `dest` is an existing entry other than a directory, a dangling link included, and the
 /// copy keeps existing files, nothing is copied and `source` is not even looked at.
 ///
-/// A directory is copied only with [`CopyOptions::recursive`], and never into itself.
+/// A directory is copied only with [`CopyOptions::recursive`], and never into itself, which is
+/// checked before any directory is created.
+/// A `source` that is a link to a directory is followed, and its directory is copied.
+/// Links met while walking the tree are copied as links instead, so copying a junction directly
+/// and copying it as part of a tree give different results.
 /// The copy creates missing directories with the permissions of their source, and merges into
 /// existing directories, keeping their permissions.
-/// Entries found inside the destination are never followed: a link where a directory goes is an
-/// error.
+/// Entries found inside the destination are never followed: a link where a directory goes, or
+/// where a file of the tree would be written, is an error.
 ///
 /// Each file and link is kept or replaced as [`CopyOptions::existing`] says, and a dangling link
 /// counts as existing.
@@ -76,17 +83,20 @@ pub enum IntoDirectory {
 /// On Windows, a junction stays a junction and a symbolic link stays a symbolic link, which needs
 /// the privilege to create symbolic links.
 ///
-/// A failed copy never changes `source`, but may leave the destination partly written: a
-/// replaced file truncated, a replaced link removed, or a tree partly copied.
+/// A failed copy never changes a `source` that does not alias the destination, but may leave the
+/// destination partly written: a replaced file truncated, a replaced link removed, or a tree
+/// partly copied.
+/// The crate docs list the aliases this does not cover.
 ///
 /// # Errors
 ///
 /// - [`Error::SourceNotFound`] when `source` does not exist, or is a dangling link.
 /// - [`Error::SourceIsDirectory`] when `source` is a directory and the copy is not recursive.
 /// - [`Error::IntoItself`] when the destination of a directory is that directory or inside it.
-/// - [`Error::SameFile`] when a file or link would replace the file it is, or points to.
-/// - [`Error::DestinationIsLink`] when a directory would be copied to a link inside the
-///   destination.
+/// - [`Error::SameFile`] when a file would replace itself, or a link would replace itself or an
+///   entry it leads to.
+/// - [`Error::DestinationIsLink`] when a directory, or a file of a tree, would be copied to a link
+///   inside the destination.
 /// - [`Error::CreateDir`] when a directory would replace a file.
 /// - [`Error::Copy`] when a file or link cannot be copied, or a link would replace a directory.
 /// - Another variant naming the operation and paths when the file system fails.
@@ -125,7 +135,8 @@ pub async fn cp(
     };
 
     if !source_is_dir {
-        return copy_entry(source, &to, source_entry.file_type(), existing).await;
+        let to_entry = entry_metadata(&to).await?;
+        return copy_entry(source, &to, source_entry.file_type(), to_entry, existing).await;
     }
     if !recursive {
         return Err(Error::SourceIsDirectory {
@@ -140,11 +151,7 @@ pub async fn cp(
                 path: source.to_path_buf(),
                 source: err,
             })?;
-    let resolved = resolve(&to).await.map_err(|source| Error::Metadata {
-        path: to.clone(),
-        source,
-    })?;
-    if resolved.starts_with(canonical_source) {
+    if reaches_into(&to, &canonical_source).await? {
         return Err(Error::IntoItself {
             from: source.to_path_buf(),
             to,
@@ -223,80 +230,75 @@ async fn copy_entries(source: &Path, dest: &Path, existing: ExistingFile) -> Res
         })?;
         if file_type.is_dir() {
             Box::pin(copy_dir(&from, &to, existing)).await?;
-        } else {
-            copy_entry(&from, &to, file_type, existing).await?;
+            continue;
         }
+        let to_entry = entry_metadata(&to).await?;
+        // A file is never written through a link found inside the destination.
+        if existing == ExistingFile::Overwrite
+            && !file_type.is_symlink()
+            && to_entry.as_ref().is_some_and(Metadata::is_symlink)
+        {
+            return Err(Error::DestinationIsLink { path: to });
+        }
+        copy_entry(&from, &to, file_type, to_entry, existing).await?;
     }
     Ok(())
 }
 
-/// Copies the file or symbolic link `from`, of type `file_type`, to `to`.
+/// Copies the file or symbolic link `from`, of type `file_type`, to `to`, whose entry is
+/// `to_entry`.
 async fn copy_entry(
     from: &Path,
     to: &Path,
     file_type: FileType,
+    to_entry: Option<Metadata>,
     existing: ExistingFile,
 ) -> Result<(), Error> {
-    let to_entry = entry_metadata(to).await?;
-    if existing == ExistingFile::Skip && to_entry.is_some() {
+    let Some(to_entry) = to_entry else {
+        return copy_new_entry(from, to, file_type).await;
+    };
+    if existing == ExistingFile::Skip {
         return Ok(());
     }
-    // A file must not replace itself, as the native copy empties the destination first, and a
-    // link must not replace its own referent.
-    // A link replacing a link loses nothing, so links pointing to the same file are no conflict.
-    let replaces_link =
-        file_type.is_symlink() && to_entry.as_ref().is_some_and(Metadata::is_symlink);
-    if !replaces_link && platform::is_same_file(from, to).await {
+    // A file must not replace itself, as the native copy empties the destination first.
+    // A link must not replace itself or an entry it leads to, while replacing an independent
+    // link to the same file loses nothing.
+    let same = if file_type.is_symlink() {
+        is_same_entry(from, to).await? || link_reaches(from, to).await?
+    } else {
+        is_same_file(from, to).await?
+    };
+    if same {
         return Err(Error::SameFile {
             from: from.to_path_buf(),
             to: to.to_path_buf(),
         });
     }
-    let copy_error = |source| Error::Copy {
+    if file_type.is_symlink() {
+        if to_entry.is_dir() {
+            return Err(Error::Copy {
+                from: from.to_path_buf(),
+                to: to.to_path_buf(),
+                source: io::ErrorKind::IsADirectory.into(),
+            });
+        }
+        rm_rf(to).await?;
+    }
+    copy_new_entry(from, to, file_type).await
+}
+
+/// Copies the file or symbolic link `from`, of type `file_type`, to `to`, which holds no link.
+async fn copy_new_entry(from: &Path, to: &Path, file_type: FileType) -> Result<(), Error> {
+    let copied = if file_type.is_symlink() {
+        platform::copy_link(from, to, file_type).await
+    } else {
+        tokio::fs::copy(from, to).await.map(|_| ())
+    };
+    copied.map_err(|source| Error::Copy {
         from: from.to_path_buf(),
         to: to.to_path_buf(),
         source,
-    };
-
-    if !file_type.is_symlink() {
-        tokio::fs::copy(from, to).await.map_err(copy_error)?;
-        return Ok(());
-    }
-    match to_entry {
-        Some(entry) if entry.is_dir() => {
-            return Err(copy_error(io::ErrorKind::IsADirectory.into()));
-        }
-        Some(_) => rm_rf(to).await?,
-        None => {}
-    }
-    platform::copy_link(from, to, file_type)
-        .await
-        .map_err(copy_error)
-}
-
-/// Returns where `path` is, or will be once its missing directories are created, with every
-/// link resolved.
-async fn resolve(path: &Path) -> io::Result<PathBuf> {
-    let mut resolved = PathBuf::new();
-    for component in std::path::absolute(path)?.components() {
-        match component {
-            // `resolved` holds no links, so its parent is the directory before it.
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::Normal(name) => {
-                resolved.push(name);
-                match tokio::fs::canonicalize(&resolved).await {
-                    Ok(canonical) => resolved = canonical,
-                    // A missing name is created as a plain directory.
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err),
-                }
-            }
-            other => resolved.push(other),
-        }
-    }
-    Ok(resolved)
+    })
 }
 
 #[cfg(test)]
@@ -580,5 +582,21 @@ mod tests {
             "unexpected result {result:?}"
         );
         assert_eq!(read(&file), "kept");
+    }
+
+    #[tokio::test]
+    async fn creates_nothing_inside_the_source_on_the_way_out() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source");
+        let occupied = temp.path().join("occupied");
+        write(&source.join("file.txt"), "contents");
+        write(&occupied, "occupied");
+
+        // The spelling passes through `source/new`, which the copy would have to create.
+        let dest = source.join("new").join("..").join("..").join("occupied");
+        let result = cp(&source, &dest, RECURSIVE).await;
+        assert!(result.is_err(), "unexpected result {result:?}");
+        assert!(!source.join("new").exists());
+        assert_eq!(read(&occupied), "occupied");
     }
 }

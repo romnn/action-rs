@@ -32,9 +32,15 @@
 //!
 //! The reasons are recorded in [ADR 3](https://github.com/romnn/action-rs/blob/main/adr/0003-io-mutates-forward-only-on-native-primitives.md).
 //!
-//! A failed [`cp`] or [`mv`] never loses or changes its source.
+//! A failed [`cp`] or [`mv`] never loses or changes a source that does not alias the destination.
 //! A destination that was being replaced may be left partly written or removed, as with `cp`,
 //! `mv -f` and `@actions/io`.
+//!
+//! These aliases are known limits, which `@actions/io` has too:
+//!
+//! - a destination that names the source in another case on a case-insensitive volume;
+//! - a destination file that is a hard link to a file of the source;
+//! - a source link whose target lies in a directory that [`mv`] replaces.
 //!
 //! The operations are not atomic against other writers.
 //! Keeping or refusing an existing destination, and refusing to copy a file onto itself, are
@@ -75,7 +81,7 @@ pub use which::{find_in_path, which};
 use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// Reads the metadata of `path`, following symbolic links, or `None` when nothing is there.
 async fn metadata(path: &Path) -> Result<Option<Metadata>, Error> {
@@ -114,20 +120,134 @@ fn parent(path: &Path) -> &Path {
 /// [`Path::file_name`] skips a trailing `.`, while `@actions/io` reads `src/.` as the contents of
 /// `src`.
 fn file_name(path: &Path) -> Option<&OsStr> {
+    if ends_in_dot(trim_separators(path)) {
+        None
+    } else {
+        path.file_name()
+    }
+}
+
+/// Returns `path` rebuilt from its components when it is spelled with a trailing separator or
+/// `.`, as `link/` or `link/.` are, so that it names the entry itself.
+fn plain_spelling(path: &Path) -> Option<PathBuf> {
+    let trimmed = trim_separators(path);
+    let trailing = trimmed.len() < path.as_os_str().len() || ends_in_dot(trimmed);
+    trailing.then(|| path.components().collect())
+}
+
+/// Returns the bytes of `path` without its trailing separators.
+fn trim_separators(path: &Path) -> &[u8] {
     let mut bytes = path.as_os_str().as_encoded_bytes();
     while let Some((&last, rest)) = bytes.split_last()
         && is_separator(last)
     {
         bytes = rest;
     }
-    let ends_in_dot = bytes
+    bytes
+}
+
+/// Whether the last component of the path spelled `bytes` is `.`.
+fn ends_in_dot(bytes: &[u8]) -> bool {
+    bytes
         .strip_suffix(b".")
-        .is_some_and(|rest| rest.last().is_none_or(|&byte| is_separator(byte)));
-    if ends_in_dot { None } else { path.file_name() }
+        .is_some_and(|rest| rest.last().is_none_or(|&byte| is_separator(byte)))
 }
 
 fn is_separator(byte: u8) -> bool {
     std::path::is_separator(char::from(byte))
+}
+
+/// Whether the link `from` leads to the entry `to`, which replacing `to` would break.
+///
+/// It follows the chain of links from `from`, and checks every path on the way, with each
+/// directory in it, against the entry `to` itself.
+async fn link_reaches(from: &Path, to: &Path) -> Result<bool, Error> {
+    /// As many links as Linux follows before it reports a loop.
+    const MAX_LINKS: usize = 40;
+
+    let mut link = from.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let target = tokio::fs::read_link(&link)
+            .await
+            .map_err(|source| Error::Metadata {
+                path: link.clone(),
+                source,
+            })?;
+        link = parent(&link).join(target);
+        for step in link.ancestors() {
+            if is_same_entry(step, to).await? {
+                return Ok(true);
+            }
+        }
+        if !entry_metadata(&link)
+            .await?
+            .is_some_and(|link| link.is_symlink())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `a` and `b` name the same existing file, following links, or `false` when either is
+/// missing.
+async fn is_same_file(a: &Path, b: &Path) -> Result<bool, Error> {
+    identity(b, platform::is_same_file(a, b).await)
+}
+
+/// Whether `a` and `b` are the same entry, a link compared as itself, or `false` when either is
+/// missing.
+async fn is_same_entry(a: &Path, b: &Path) -> Result<bool, Error> {
+    identity(b, platform::is_same_entry(a, b).await)
+}
+
+fn identity(path: &Path, same: io::Result<bool>) -> Result<bool, Error> {
+    match same {
+        Ok(same) => Ok(same),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(Error::Metadata {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Whether `path`, or a directory created on the way to it, is the canonical directory `dir` or
+/// lies inside it.
+///
+/// Each existing part of `path` is resolved by the file system, and a missing part is a directory
+/// created at that place, so `dir/new/../..` counts as inside `dir`.
+async fn reaches_into(path: &Path, dir: &Path) -> Result<bool, Error> {
+    let metadata_error = |source| Error::Metadata {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut resolved = PathBuf::new();
+    for component in std::path::absolute(path)
+        .map_err(metadata_error)?
+        .components()
+    {
+        match component {
+            // `resolved` holds no links, so its parent is the directory before it.
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                match tokio::fs::canonicalize(&resolved).await {
+                    Ok(canonical) => resolved = canonical,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        if resolved.starts_with(dir) {
+                            return Ok(true);
+                        }
+                    }
+                    Err(err) => return Err(metadata_error(err)),
+                }
+            }
+            other => resolved.push(other),
+        }
+    }
+    Ok(resolved.starts_with(dir))
 }
 
 #[cfg(test)]

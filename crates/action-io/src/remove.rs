@@ -1,6 +1,6 @@
 use crate::{Error, platform};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Removes the file, symbolic link or directory tree at `path`, as `rm -rf` does.
 ///
@@ -21,22 +21,13 @@ use std::path::{Path, PathBuf};
 /// resolve as written.
 pub async fn rm_rf(path: impl AsRef<Path>) -> Result<(), Error> {
     let path = path.as_ref();
-    let remove_error = |source| Error::Remove {
-        path: path.to_path_buf(),
-        source,
-    };
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(remove_error(err)),
-    }
-    // The OS resolves `link/` to the directory behind the link, so remove the entry by its plain
-    // name, which only drops trailing separators and `.` from a path that resolved as written.
-    let entry: PathBuf = path.components().collect();
-    match platform::remove(&entry).await {
+    match platform::remove(path).await {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(remove_error(err)),
+        Err(source) => Err(Error::Remove {
+            path: path.to_path_buf(),
+            source,
+        }),
     }
 }
 

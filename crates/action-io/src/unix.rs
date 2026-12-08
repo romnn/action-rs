@@ -8,11 +8,19 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 /// Removes the file, symbolic link or directory tree `path`, never following a link.
+///
+/// A path spelled with a trailing separator or `.` must resolve as written, and is then removed by
+/// its plain name.
 pub(crate) async fn remove(path: &Path) -> io::Result<()> {
-    if tokio::fs::symlink_metadata(path).await?.is_dir() {
-        tokio::fs::remove_dir_all(path).await
+    let plain = crate::plain_spelling(path);
+    if plain.is_some() {
+        tokio::fs::symlink_metadata(path).await?;
+    }
+    let entry = plain.as_deref().unwrap_or(path);
+    if tokio::fs::symlink_metadata(entry).await?.is_dir() {
+        tokio::fs::remove_dir_all(entry).await
     } else {
-        tokio::fs::remove_file(path).await
+        tokio::fs::remove_file(entry).await
     }
 }
 
@@ -23,15 +31,38 @@ pub(crate) async fn copy_link(from: &Path, to: &Path, _file_type: FileType) -> i
     tokio::fs::symlink(target, to).await
 }
 
-/// Whether `a` and `b` are the same existing file, through links and hard links alike.
+/// Whether `a` and `b` are the same file, following links.
 ///
 /// It compares device and inode from `stat`, which never opens the file, so a FIFO cannot block
 /// it.
-pub(crate) async fn is_same_file(a: &Path, b: &Path) -> bool {
-    match (tokio::fs::metadata(a).await, tokio::fs::metadata(b).await) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
+pub(crate) async fn is_same_file(a: &Path, b: &Path) -> io::Result<bool> {
+    let (a, b) = (tokio::fs::metadata(a).await?, tokio::fs::metadata(b).await?);
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+/// Whether `a` and `b` are the same entry, comparing a link itself rather than its target.
+pub(crate) async fn is_same_entry(a: &Path, b: &Path) -> io::Result<bool> {
+    let a = tokio::fs::symlink_metadata(a).await?;
+    let b = tokio::fs::symlink_metadata(b).await?;
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+/// Whether the directory `path` is the root of a mounted file system, which lies on another
+/// device than the directory holding it.
+pub(crate) async fn is_mount_point(path: &Path) -> io::Result<bool> {
+    let directory = tokio::fs::symlink_metadata(path).await?;
+    let parent = tokio::fs::metadata(crate::parent(path)).await?;
+    Ok(directory.dev() != parent.dev())
+}
+
+/// Whether the error of a rename says that the destination is a directory it cannot replace.
+pub(crate) fn is_directory_collision(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::AlreadyExists
+            | io::ErrorKind::DirectoryNotEmpty
+            | io::ErrorKind::IsADirectory
+    )
 }
 
 /// Whether `tool` starts at the root of the file system.
@@ -84,7 +115,7 @@ mod tests {
         rm_rf,
     };
     use action_core::env::EnvMap;
-    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _, symlink};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
 
     const RECURSIVE: CopyOptions = CopyOptions {
@@ -601,26 +632,38 @@ mod tests {
         assert_eq!(read(&dir.join("source.txt")), "contents");
     }
 
-    #[tokio::test]
-    async fn moves_a_fifo_without_opening_it() {
+    /// Apple targets lack `mkfifoat`.
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn moves_a_fifo_without_opening_it() {
+        use std::os::unix::fs::FileTypeExt as _;
+
         let temp = TempDir::new();
         let fifo = temp.path().join("fifo");
         let dest = temp.path().join("dest");
         write(&dest, "old");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("run mkfifo");
-        assert!(status.success());
+        let user_read_write = rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR;
+        rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, user_read_write).expect("create FIFO");
 
         // Opening the FIFO to compare identities would wait for a writer forever.
-        let moved = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            mv(&fifo, &dest, ExistingDestination::Replace),
-        )
-        .await
-        .expect("move without blocking");
-        moved.expect("move FIFO");
+        // The move runs on its own thread, which is left behind if it blocks, so the test fails
+        // instead of waiting for it.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let (fifo, dest) = (fifo.clone(), dest.clone());
+            move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("build runtime");
+                let moved = runtime.block_on(mv(&fifo, &dest, ExistingDestination::Replace));
+                sender.send(moved).expect("report the move");
+            }
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("move without blocking")
+            .expect("move FIFO");
+
         assert!(!fifo.exists());
         assert!(
             dest.symlink_metadata()
@@ -654,5 +697,117 @@ mod tests {
             "unexpected result {result:?}"
         );
         assert!(!source.join("backup").exists());
+    }
+
+    #[tokio::test]
+    async fn refuses_to_write_a_file_through_a_nested_link() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source");
+        let dest = temp.path().join("dest");
+        let shared = temp.path().join("shared.txt");
+        write(&source.join("config"), "new");
+        write(&shared, "shared");
+        std::fs::create_dir(&dest).expect("create destination");
+        symlink(&shared, dest.join("config")).expect("create link");
+
+        let options = CopyOptions {
+            into_directory: IntoDirectory::Contents,
+            ..RECURSIVE
+        };
+        let result = cp(&source, &dest, options).await;
+        assert!(
+            matches!(&result, Err(Error::DestinationIsLink { path }) if *path == dest.join("config")),
+            "unexpected result {result:?}"
+        );
+        assert_eq!(read(&shared), "shared");
+    }
+
+    #[tokio::test]
+    async fn refuses_to_copy_a_link_onto_itself() {
+        let temp = TempDir::new();
+        let release = temp.path().join("release.txt");
+        let current = temp.path().join("current");
+        write(&release, "release");
+        symlink("release.txt", &current).expect("create link");
+
+        let result = cp(&current, &current, CopyOptions::default()).await;
+        assert!(
+            matches!(result, Err(Error::SameFile { .. })),
+            "unexpected result {result:?}"
+        );
+        // The link is not removed before the copy reads it.
+        assert_eq!(
+            std::fs::read_link(&current).expect("read link"),
+            Path::new("release.txt")
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_to_replace_a_link_the_source_leads_through() {
+        let temp = TempDir::new();
+        let release = temp.path().join("release.txt");
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        write(&release, "release");
+        symlink("release.txt", &b).expect("create link");
+        symlink("b", &a).expect("create link to link");
+
+        // `a` reaches `release.txt` through `b`, so `a` replacing `b` would leave `b -> b`.
+        let copied = cp(&a, &b, CopyOptions::default()).await;
+        assert!(
+            matches!(copied, Err(Error::SameFile { .. })),
+            "unexpected result {copied:?}"
+        );
+        let moved = mv(&a, &b, ExistingDestination::Replace).await;
+        assert!(
+            matches!(moved, Err(Error::SameFile { .. })),
+            "unexpected result {moved:?}"
+        );
+        assert_eq!(
+            std::fs::read_link(&b).expect("read link"),
+            Path::new("release.txt")
+        );
+        assert_eq!(read(&a), "release");
+    }
+
+    #[tokio::test]
+    async fn keeps_a_file_a_link_spelled_as_a_directory_cannot_replace() {
+        let temp = TempDir::new();
+        let dir = temp.path().join("dir");
+        let link = temp.path().join("link");
+        let file = temp.path().join("file.txt");
+        write(&dir.join("inner.txt"), "inner");
+        write(&file, "kept");
+        symlink(&dir, &link).expect("create directory link");
+
+        // `link/` reads as a directory, but the rename fails with `ENOTDIR`, which no removal
+        // can resolve.
+        let mut spelled = link.clone().into_os_string();
+        spelled.push("/");
+        let result = mv(&spelled, &file, ExistingDestination::Replace).await;
+        assert!(
+            matches!(result, Err(Error::Move { .. })),
+            "unexpected result {result:?}"
+        );
+        assert_eq!(read(&file), "kept");
+        assert_eq!(read(&link.join("inner.txt")), "inner");
+    }
+
+    #[tokio::test]
+    async fn recognizes_mount_points() {
+        let temp = TempDir::new();
+        std::fs::create_dir(temp.path().join("dir")).expect("create directory");
+
+        // `/dev` is a file system of its own on Linux and macOS.
+        assert!(
+            super::is_mount_point(Path::new("/dev"))
+                .await
+                .expect("check /dev")
+        );
+        assert!(
+            !super::is_mount_point(&temp.path().join("dir"))
+                .await
+                .expect("check directory")
+        );
     }
 }

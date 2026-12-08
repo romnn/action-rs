@@ -37,22 +37,22 @@ pub enum Error {
         to: PathBuf,
     },
 
-    /// A directory would be copied onto itself or into a directory inside it.
+    /// A directory would be copied or moved onto itself or into a directory inside it.
     #[error(
-        "failed to copy {} to {}: the destination is the directory itself or inside it",
+        "failed to put {} at {}: the destination is the directory itself or inside it",
         .from.display(),
         .to.display()
     )]
     IntoItself {
-        /// The directory that was copied.
+        /// The directory that was copied or moved.
         from: PathBuf,
-        /// The destination of the copy.
+        /// The destination.
         to: PathBuf,
     },
 
-    /// A directory would be copied to a symbolic link found inside the destination, which the copy
-    /// never follows.
-    #[error("failed to copy a directory to {}: it is a symbolic link", .path.display())]
+    /// A directory or file would be copied to a symbolic link found inside the destination,
+    /// which the copy never follows.
+    #[error("failed to copy to {}: it is a symbolic link inside the destination", .path.display())]
     DestinationIsLink {
         /// The link.
         path: PathBuf,
