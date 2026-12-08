@@ -68,6 +68,12 @@ version = "0.0.13"
 [[package]]
 name = "action-io"
 version = "0.0.13"
+dependencies = [
+ "action-core",
+ "rustix",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "action-model"

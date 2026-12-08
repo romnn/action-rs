@@ -31,6 +31,16 @@ rustdoc-args = ["--cfg", "docsrs"]
 rustc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+
+action-core.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

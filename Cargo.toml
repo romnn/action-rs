@@ -32,7 +32,7 @@ action-model = { path = "crates/action-model" }
 thiserror = "2"
 parking_lot = "0"
 indexmap = { version = "2", features = ["serde"] }
-rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] }
 tokio = { version = "1", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 
