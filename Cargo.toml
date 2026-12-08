@@ -34,7 +34,7 @@ serde_yaml = "0"
 
 # testing
 color-eyre = { version = "0", default-features = false, features = ["track-caller"] }
-similar-asserts = "1"
+similar-asserts = "2.0.0"
 
 [workspace.lints.rust]
 warnings = { level = "warn", priority = -1 }

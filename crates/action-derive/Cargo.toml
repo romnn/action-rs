@@ -35,7 +35,7 @@ rustc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 proc-macro2 = "1"
-syn = { version = "2", features = ["full"] }
+syn = { version = "3.0.10", features = ["full"] }
 quote = "1"
 thiserror.workspace = true
 
