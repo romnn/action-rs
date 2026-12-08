@@ -305,7 +305,8 @@ pub fn issue_file_command(
 fn append_line(path: impl AsRef<Path>, line: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-    // One write per record, so records appended concurrently cannot interleave.
+    // Write the record and its newline from one buffer, so another append can only land between
+    // them if the OS accepts the record in parts.
     file.write_all(format!("{line}\n").as_bytes())
 }
 
@@ -614,7 +615,7 @@ mod tests {
 
     #[test]
     fn add_path_appends_to_the_path_file() {
-        // The runner may already hold entries from earlier steps, which must survive.
+        // An earlier call in the same step may already have added an entry, which must survive.
         let file = CommandFile::new();
         std::fs::write(file.path(), "/opt/earlier/bin\n").expect("seed command file");
         let env = EnvMap::from_iter([("GITHUB_PATH", file.path())]);
