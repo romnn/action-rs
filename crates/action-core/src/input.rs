@@ -21,11 +21,23 @@ pub struct Input<'a> {
 /// That is `INPUT_` followed by `name`, with spaces replaced by `_` and letters uppercased.
 /// Input names come from the UTF-8 action manifest, so invalid bytes are replaced.
 pub fn env_var_name(name: impl AsRef<OsStr>) -> OsString {
-    let name = name
+    let name: String = name
         .as_ref()
         .to_string_lossy()
-        .replace(' ', "_")
-        .to_uppercase();
+        .chars()
+        .map(|c| {
+            if c == ' ' {
+                return '_';
+            }
+            // The runner uppercases with .NET's one-to-one mapping, which keeps a letter such as
+            // `ß` whose full uppercase form has several letters.
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(upper), None) => upper,
+                _ => c,
+            }
+        })
+        .collect();
     format!("INPUT_{name}").into()
 }
 
@@ -179,6 +191,7 @@ mod tests {
         sim_assert_eq!(super::env_var_name("some-input"), "INPUT_SOME-INPUT");
         sim_assert_eq!(super::env_var_name("some input"), "INPUT_SOME_INPUT");
         sim_assert_eq!(super::env_var_name("café"), "INPUT_CAFÉ");
+        sim_assert_eq!(super::env_var_name("straße"), "INPUT_STRAßE");
 
         // The runner prefixes every name, including one that already starts with `INPUT_`.
         sim_assert_eq!(super::env_var_name("INPUT_token"), "INPUT_INPUT_TOKEN");
