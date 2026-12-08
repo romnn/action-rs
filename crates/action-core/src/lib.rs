@@ -221,7 +221,9 @@ pub struct Command {
 }
 
 impl Command {
-    /// Creates a command from its name, message and properties, which are escaped when displayed.
+    /// Creates a command from its name, raw message and raw property values.
+    ///
+    /// Displaying escapes the message and the property values, but not the name or property keys.
     #[must_use]
     pub fn new(name: String, message: String, props: HashMap<String, String>) -> Self {
         Self {
@@ -577,8 +579,14 @@ mod tests {
             .property("title", "")
             .property("file", "src/lib.rs")
             .property("line", "")
+            .property("col", "3")
             .build();
-        sim_assert_eq!(cmd.to_string(), "::notice file=src/lib.rs::message");
+        let displayed = cmd.to_string();
+        assert!(
+            displayed == "::notice file=src/lib.rs,col=3::message"
+                || displayed == "::notice col=3,file=src/lib.rs::message",
+            "{displayed}"
+        );
 
         let cmd = CommandBuilder::new("notice", "message")
             .property("title", "")
