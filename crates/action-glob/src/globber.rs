@@ -149,7 +149,10 @@ impl GlobOptions {
 /// glob, so `/src/**/*.rs` reads only below `/src`.
 /// The search path is inferred as `@actions/glob` infers it, which reads some bracket expressions
 /// differently from the matcher: `[]x]` is the literal name `[]x]` and `[!]` the literal name `!`.
-/// Such a pattern matches nothing, as with `@actions/glob`.
+/// Where such a pattern sets the search path, as `[]x]/*` alone does, it matches nothing, as with
+/// `@actions/glob`, because the walk starts at a path the matcher rejects.
+/// Where another pattern starts the walk higher up, the matcher's reading applies: after
+/// `Cargo.*`, the negation `![]C]argo.toml` removes `Cargo.toml`.
 ///
 /// See the [crate documentation](crate) for where this port differs from `@actions/glob`.
 #[derive(Debug, Clone)]
@@ -482,6 +485,26 @@ mod tests {
 
     fn glob(patterns: &str) -> Vec<PathBuf> {
         glob_with(patterns, GlobOptions::default()).expect("glob")
+    }
+
+    /// A bracket expression the search-path parser reads as a literal name still matches as a
+    /// class when another pattern starts the walk.
+    #[test]
+    fn bracket_search_paths_apply_only_to_their_own_pattern() {
+        let dir = TempDir::new();
+        dir.file("Cargo.toml", "");
+        let lock = dir.file("Cargo.lock", "");
+
+        // Alone, the walk starts at the missing directory `[]C]argo.toml`
+        assert_eq!(glob(&dir.pattern("[]C]argo.toml")), [] as [PathBuf; 0]);
+
+        // After `Cargo.*`, the class `[]C]` matches the `C` of `Cargo.toml`
+        let patterns = format!(
+            "{}\n!{}",
+            dir.pattern("Cargo.*"),
+            dir.pattern("[]C]argo.toml")
+        );
+        assert_eq!(glob(&patterns), [lock]);
     }
 
     #[test]

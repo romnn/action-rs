@@ -5,6 +5,8 @@
 //! win, `#` comments, and `~` for the home directory.
 //! [`hash_files`] computes the hash of the `hashFiles()` expression of runner v2.338.2, which
 //! cache keys depend on.
+//! [ADR 4](https://github.com/romnn/action-rs/blob/main/adr/0004-glob-mirrors-actions-glob-and-hash-files-the-runner.md)
+//! records why the two follow different references.
 //!
 //! # Examples
 //!
@@ -33,8 +35,8 @@
 //!   [`Globber`] is given, and is [`PatternError::HomeUnset`] without it, where Node.js also asks
 //!   the account database.
 //! - On Windows, a bracket expression compares characters by their single upper and lower case,
-//!   which differs from JavaScript for the few whose case mappings are not one to one: `[k]`
-//!   matches the Kelvin sign here, and `[ςa]` does not match `σ`.
+//!   which differs from JavaScript for the few whose case mappings are not one to one: `[kK]`
+//!   matches the Kelvin sign `K` here, and `[ςa]` does not match `σ`.
 //! - On Windows, a glob in the server or share of a UNC root is
 //!   [`PatternError::GlobInRoot`], where `@actions/glob` reads `\\server\shar[e]` as the share
 //!   `share`.

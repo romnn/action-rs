@@ -62,6 +62,7 @@ impl HashFilesOptions {
     ///
     /// Without it, or when it is empty, the workspace is `GITHUB_WORKSPACE`, or the working
     /// directory where that is unset or empty.
+    /// A relative workspace, such as `.`, is below the working directory.
     #[must_use]
     pub fn workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
         self.workspace = Some(workspace.into());
@@ -132,6 +133,9 @@ pub fn hash_files(
             None => std::env::current_dir().map_err(HashFilesError::WorkingDirectory)?,
         },
     };
+    // A relative workspace is below the working directory, so `.` does not resolve to an empty
+    // path, which every path starts with.
+    let workspace = std::path::absolute(&workspace).map_err(HashFilesError::WorkingDirectory)?;
     let workspace = resolve_dots(&workspace);
 
     let mut hash = Sha256::new();
@@ -349,6 +353,29 @@ mod tests {
         let options = HashFilesOptions::default().workspace("");
         let hash = hash_files(&dir.pattern("**/*.txt"), options, &env).expect("hash files");
         assert_eq!(hash.as_deref(), Some(EXPECTED_HASH));
+    }
+
+    /// A relative workspace is anchored at the working directory, which tests run in, so `.`
+    /// holds the crate's own files but not a file in a temporary directory.
+    #[test]
+    fn relative_workspace_is_below_the_working_directory() {
+        let cwd = std::env::current_dir().expect("working directory");
+        let hash_with = |pattern: &str, workspace: &std::path::Path| {
+            let options = HashFilesOptions::default().workspace(workspace);
+            hash_files(pattern, options, &EnvMap::default()).expect("hash files")
+        };
+        let in_workspace = hash_with("Cargo.toml", &cwd);
+        assert!(in_workspace.is_some());
+        assert_eq!(hash_with("Cargo.toml", ".".as_ref()), in_workspace);
+        assert_eq!(hash_with("Cargo.toml", "src/..".as_ref()), in_workspace);
+
+        // An absolute path outside the working directory
+        let dir = workspace_tree();
+        assert_eq!(hash_with(&dir.pattern("outside.txt"), ".".as_ref()), None);
+        assert_eq!(
+            hash_with(&dir.pattern("outside.txt"), "src/..".as_ref()),
+            None
+        );
     }
 
     /// A path through `..` that leaves the workspace is outside it, though its text starts with
