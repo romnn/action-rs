@@ -33,7 +33,7 @@ impl<'a> Sink<'a> {
         self.received
     }
 
-    async fn write(&mut self, chunk: &[u8]) -> io::Result<()> {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<()> {
         self.received = true;
         if let Some(on_chunk) = &mut self.listeners.on_chunk {
             on_chunk(chunk);
@@ -42,18 +42,18 @@ impl<'a> Sink<'a> {
             self.lines.push(chunk, on_line);
         }
         if let Some(forward) = &mut self.forward {
-            forward.write(chunk).await?;
+            forward.write(chunk)?;
         }
         Ok(())
     }
 
     /// Passes on what is left of the output once no more arrives.
-    async fn finish(&mut self) -> io::Result<()> {
+    fn finish(&mut self) -> io::Result<()> {
         if let Some(on_line) = &mut self.listeners.on_line {
             self.lines.finish(on_line);
         }
         if let Some(forward) = &mut self.forward {
-            forward.finish().await?;
+            forward.finish()?;
         }
         Ok(())
     }
@@ -104,8 +104,8 @@ pub(crate) async fn communicate(
             None => child.wait().await?,
         }
     };
-    stdout.finish().await?;
-    stderr.finish().await?;
+    stdout.finish()?;
+    stderr.finish()?;
     Ok(status)
 }
 
@@ -135,6 +135,6 @@ async fn drain(pipe: Option<impl AsyncRead + Unpin>, sink: &mut Sink<'_>) -> io:
         if pipe.read_buf(&mut chunk).await? == 0 {
             return Ok(());
         }
-        sink.write(&chunk).await?;
+        sink.write(&chunk)?;
     }
 }

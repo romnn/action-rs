@@ -1,7 +1,6 @@
 //! Forwarding the output of a tool to the stdout and stderr of the current process.
 
-use std::io::{self, IsTerminal as _};
-use tokio::io::AsyncWriteExt as _;
+use std::io::{self, IsTerminal as _, Write as _};
 
 /// A stream of the current process.
 #[derive(Debug, Clone, Copy)]
@@ -13,19 +12,18 @@ pub(crate) enum Console {
 impl Console {
     /// Writes `bytes` and flushes them, so a partial line shows up in the log right away.
     ///
-    /// Tokio writes on a blocking thread, so a log reader that falls behind only delays this
-    /// write, not the other streams of the tool.
-    pub(crate) async fn write(self, bytes: &[u8]) -> io::Result<()> {
+    /// The write blocks while the stream is full.
+    pub(crate) fn write(self, bytes: &[u8]) -> io::Result<()> {
         match self {
             Self::Stdout => {
-                let mut stdout = tokio::io::stdout();
-                stdout.write_all(bytes).await?;
-                stdout.flush().await
+                let mut stdout = io::stdout().lock();
+                stdout.write_all(bytes)?;
+                stdout.flush()
             }
             Self::Stderr => {
-                let mut stderr = tokio::io::stderr();
-                stderr.write_all(bytes).await?;
-                stderr.flush().await
+                let mut stderr = io::stderr().lock();
+                stderr.write_all(bytes)?;
+                stderr.flush()
             }
         }
     }
@@ -54,19 +52,19 @@ impl Forward {
         Self { console, decoder }
     }
 
-    pub(crate) async fn write(&mut self, chunk: &[u8]) -> io::Result<()> {
+    pub(crate) fn write(&mut self, chunk: &[u8]) -> io::Result<()> {
         match &mut self.decoder {
-            Some(decoder) => self.console.write(decoder.decode(chunk).as_bytes()).await,
-            None => self.console.write(chunk).await,
+            Some(decoder) => self.console.write(decoder.decode(chunk).as_bytes()),
+            None => self.console.write(chunk),
         }
     }
 
     /// Writes a character the output ended in the middle of, as `U+FFFD`.
-    pub(crate) async fn finish(&mut self) -> io::Result<()> {
+    pub(crate) fn finish(&mut self) -> io::Result<()> {
         if let Some(decoder) = &mut self.decoder {
             let rest = decoder.finish();
             if !rest.is_empty() {
-                self.console.write(rest.as_bytes()).await?;
+                self.console.write(rest.as_bytes())?;
             }
         }
         Ok(())
@@ -97,25 +95,20 @@ impl Utf8Decoder {
     }
 }
 
-/// The length of `bytes` without a UTF-8 character cut off at its end.
+/// The length of `bytes` without a character its end cuts off, which the next chunk may complete.
 fn complete_len(bytes: &[u8]) -> usize {
-    let len = bytes.len();
-    // A character is at most 4 bytes, so a cut off one starts within the last 3.
-    for back in 1..=len.min(3) {
-        let Some(&byte) = bytes.get(len - back) else {
+    let mut start = 0;
+    while let Some(rest) = bytes.get(start..) {
+        let Err(err) = std::str::from_utf8(rest) else {
             break;
         };
-        let char_len = match byte {
-            // A continuation byte, so the character starts further back.
-            0x80..=0xBF => continue,
-            0xC0..=0xDF => 2,
-            0xE0..=0xEF => 3,
-            0xF0..=0xF7 => 4,
-            _ => 1,
-        };
-        return if back < char_len { len - back } else { len };
+        match err.error_len() {
+            // Invalid bytes, which decoding replaces, so the rest is checked after them.
+            Some(invalid_len) => start += err.valid_up_to() + invalid_len,
+            None => return start + err.valid_up_to(),
+        }
     }
-    len
+    bytes.len()
 }
 
 #[cfg(test)]
@@ -149,6 +142,12 @@ mod tests {
             decode(&[b"a\xFFb", b"\x80c"]),
             ["a\u{FFFD}b", "\u{FFFD}c", ""]
         );
+    }
+
+    #[test]
+    fn replaces_a_byte_that_never_starts_a_character_right_away() {
+        // 0xC0 would start a two-byte character, but every such character has a shorter form.
+        assert_eq!(decode(&[b"a\xC0", b"b"]), ["a\u{FFFD}", "b", ""]);
     }
 
     #[test]

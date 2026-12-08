@@ -81,9 +81,10 @@ async fn find_executable(path: &Path, extensions: &[OsString]) -> Option<PathBuf
 
 cfg_select! {
     unix => {
-        /// Whether the current user may execute the file.
+        /// Whether the current process may execute the file, judged by its effective user and group.
         fn is_executable(path: &Path, _metadata: &Metadata, _extensions: &[OsString]) -> bool {
-            rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+            use rustix::fs::{Access, AtFlags, CWD};
+            rustix::fs::accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
         }
     }
     _ => {

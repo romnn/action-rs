@@ -149,8 +149,13 @@ struct EnvVar {
 /// or to stderr when [`Self::fail_on_stderr`] is set.
 /// The output is forwarded as raw bytes, except to a Windows console, which only accepts UTF-8
 /// and gets each stream decoded with invalid UTF-8 replaced by `U+FFFD`.
+/// An MSYS or Cygwin pseudo-terminal, such as mintty, counts as a console too.
 ///
-/// Listeners run on the task that drives the process, so they must return promptly.
+/// Forwarding writes block the task that drives the process, as listeners do, so listeners must
+/// return promptly.
+/// While the stdout or stderr of the current process is blocked, for example by a log reader that
+/// stalls, the tool stalls too.
+/// The runner always reads the log, so this only matters when the output is redirected elsewhere.
 ///
 /// Dropping the future of [`Self::run`] or [`Self::output`] kills the tool, but not the processes
 /// the tool started.
@@ -371,7 +376,6 @@ impl<'a> Exec<'a> {
             let line = format!("{}{EOL}", command_line(&tool, &args));
             console::Console::Stdout
                 .write(line.as_bytes())
-                .await
                 .map_err(io_error)?;
         }
         if let Some(dir) = &current_dir

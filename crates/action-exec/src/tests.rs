@@ -346,40 +346,29 @@ async fn resolves_relative_tools_against_the_working_directory() {
     assert_eq!(lines(&output.stdout), ["relative"]);
 }
 
-/// The path of `path` relative to the working directory of this process.
-#[cfg(unix)]
-fn relative_to_current_dir(path: &Path) -> PathBuf {
-    let current_dir = std::env::current_dir().expect("current directory");
-    let mut relative: PathBuf = current_dir.components().skip(1).map(|_| "..").collect();
-    relative.push(path.strip_prefix("/").expect("absolute path"));
-    relative
-}
-
 #[cfg(unix)]
 #[tokio::test]
-async fn resolves_relative_path_entries_against_the_current_process() {
+async fn resolves_relative_path_entries_to_absolute_paths() {
     let tools = TempDir::new();
     write_echo_script(tools.path());
 
-    // The tool runs in a directory deeper than the working directory of this process, so the
-    // relative entry, taken from where the tool runs, would not reach the script.
-    let elsewhere = TempDir::new();
-    let depth = std::env::current_dir()
-        .expect("current directory")
-        .components()
-        .count();
-    let deep: PathBuf = std::iter::repeat_n("nested", depth).collect();
-    let deep = elsewhere.path().join(deep);
-    std::fs::create_dir_all(&deep).expect("create nested directory");
+    // The entry leads from the working directory of this process up to the root and down to the
+    // script, so it names the script only from there.
+    let tools_dir = std::path::absolute(tools.path()).expect("absolute temporary directory");
+    let current_dir = std::env::current_dir().expect("current directory");
+    let mut entry: PathBuf = current_dir.components().skip(1).map(|_| "..").collect();
+    entry.extend(tools_dir.components().skip(1));
+    let env = EnvMap::from_iter([("PATH", entry)]);
 
-    let env = EnvMap::from_iter([("PATH", relative_to_current_dir(tools.path()))]);
-    let output = Exec::new("echo-arg")
-        .arg("found")
-        .current_dir(&deep)
-        .output(&env)
+    // An absolute path still names the script when the tool runs in another directory.
+    let resolved = crate::which::which(Path::new("echo-arg"), None, &env)
         .await
-        .expect("run");
-    assert_eq!(lines(&output.stdout), ["found"]);
+        .expect("resolve the script");
+    assert!(resolved.is_absolute(), "{resolved:?} is absolute");
+    assert_eq!(
+        std::fs::canonicalize(&resolved).expect("canonical resolved path"),
+        std::fs::canonicalize(tools_dir.join("echo-arg")).expect("canonical script path"),
+    );
 }
 
 #[cfg(unix)]
