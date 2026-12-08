@@ -1,19 +1,23 @@
 //! Rust identifiers for the input names of an action manifest.
 //!
-//! GitHub accepts any input name, so a name is reduced to the characters Rust allows in an
-//! identifier, converted to the item's conventional case, and kept clear of keywords.
+//! An input name may contain characters Rust does not allow in identifiers, so a name is reduced
+//! to identifier characters, converted to the item's conventional case, and kept clear of
+//! keywords.
 
 use heck::{ToSnakeCase, ToUpperCamelCase};
 use proc_macro2::Span;
 
 /// Returns the `snake_case` accessor function for input `name`.
 pub fn accessor(name: &str) -> syn::Ident {
-    ident(&cased(name, ToSnakeCase::to_snake_case), "input")
+    ident(&cased(name, ToSnakeCase::to_snake_case), "input_")
 }
 
 /// Returns the `UpperCamelCase` enum variant for input `name`.
 pub fn variant(name: &str) -> syn::Ident {
-    ident(&cased(name, ToUpperCamelCase::to_upper_camel_case), "Input")
+    ident(
+        &cased(name, ToUpperCamelCase::to_upper_camel_case),
+        "Input_",
+    )
 }
 
 /// Converts `name` to a case, keeping only identifier characters and a leading `_`.
@@ -38,6 +42,9 @@ fn cased(name: &str, case: impl Fn(&str) -> String) -> String {
 }
 
 /// Builds an identifier from a cased name, using `fallback` for a name without any letters.
+///
+/// The fallback ends in `_`, which case conversion never produces, so it cannot clash with the
+/// name of another input.
 ///
 /// A name that cannot start an identifier, such as one starting with a digit, gets a leading `_`.
 /// Keywords become raw identifiers, except the four that cannot, which get a trailing `_`.
@@ -134,7 +141,8 @@ mod tests {
 
         // Names that cannot start an identifier or have no letters
         sim_assert_eq!(super::accessor("2fa").to_string(), "_2fa");
-        sim_assert_eq!(super::accessor("--").to_string(), "input");
+        sim_assert_eq!(super::accessor("--").to_string(), "input_");
+        sim_assert_eq!(super::accessor("_").to_string(), "input_");
         sim_assert_eq!(super::accessor("x²").to_string(), "x");
 
         // Keywords, including `gen` of the 2024 edition
@@ -149,6 +157,6 @@ mod tests {
         sim_assert_eq!(super::variant("err").to_string(), "Err");
         sim_assert_eq!(super::variant("self").to_string(), "Self_");
         sim_assert_eq!(super::variant("2fa").to_string(), "_2fa");
-        sim_assert_eq!(super::variant("").to_string(), "Input");
+        sim_assert_eq!(super::variant("").to_string(), "Input_");
     }
 }

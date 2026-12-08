@@ -70,8 +70,9 @@ fn manifest_path(attr: &syn::Attribute) -> syn::Result<syn::LitStr> {
 /// which get a trailing `_`.
 ///
 /// A missing or malformed attribute, a manifest that cannot be read or parsed, and inputs whose
-/// variant or function clashes with another input's, with `inputs()`, or with the `parse` and
-/// `parse_from` methods of `action_core::Parse` are compile errors.
+/// variant or function clashes with another input's, with `inputs()`, or with the `parse`,
+/// `parse_from` or `default` method its type gets from `action_core::Parse` or `Default` are
+/// compile errors.
 #[proc_macro_derive(Action, attributes(action))]
 pub fn action_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let ast = syn::parse_macro_input!(input as syn::DeriveInput);
@@ -180,12 +181,13 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
 
 /// Rejects an input whose generated accessor or enum variant clashes with another generated item.
 fn check_generated_names(manifest: &Manifest, path: &syn::LitStr) -> syn::Result<()> {
-    // Accessors are `snake_case`, so only these functions can clash with them; `parse` and
-    // `parse_from` would shadow the methods of `action_core::Parse`.
+    // Accessors are `snake_case`, so only these functions can clash with them.
+    // An accessor named like a trait method would shadow it in calls such as `MyAction::parse()`.
     let mut accessors: HashMap<String, String> = [
         ("inputs", "the generated `inputs`"),
         ("parse", "`action_core::Parse::parse`"),
         ("parse_from", "`action_core::Parse::parse_from`"),
+        ("default", "`Default::default`"),
     ]
     .into_iter()
     .map(|(item, owner)| (item.to_string(), owner.to_string()))

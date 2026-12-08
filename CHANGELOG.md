@@ -2,11 +2,14 @@
 
 ## Unreleased
 
-- **Breaking: the `Action` derive names an input's function in `snake_case` and keeps keywords as
-  raw identifiers**, so `registryToken` becomes `registry_token()` and `type` becomes `r#type()`
-  instead of `type_()`.
-  Inputs named after keywords such as `gen` or `self`, or named `err`, now compile, while inputs
-  named `parse` or `parse_from`, which would shadow the methods of `Parse`, are a compile error.
+- **Breaking: the `Action` derive names an input's function in `snake_case` and its variant in
+  `UpperCamelCase`, keeping keywords as raw identifiers**, so `registryToken` becomes
+  `registry_token()`, `HTTP-token` becomes `HttpToken`, and `type` becomes `r#type()` instead of
+  `type_()`.
+  Inputs named after keywords such as `gen` or `self`, or named `err`, now compile.
+  Inputs named `parse`, `parse_from` or `default`, which would shadow the methods of `Parse` and
+  `Default`, and inputs whose names differ only in case or separators, such as `APIToken` and
+  `api-token`, are a compile error.
 - **Breaking: the `Action` derive generates the `NAME`, `DESCRIPTION` and `AUTHOR` constants**
   instead of the `name()`, `description()` and `author()` functions, so inputs with those names
   compile.
