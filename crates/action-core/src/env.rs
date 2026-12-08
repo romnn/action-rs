@@ -85,6 +85,14 @@ impl Write for OsEnv {
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
+        // SAFETY: Not upheld in general.
+        // Outside Windows, `set_var` is sound only while no other thread accesses the
+        // environment, including implicitly through libc calls such as DNS lookups.
+        // A safe method cannot require that of its callers.
+        #[expect(
+            unsafe_code,
+            reason = "making the setter sound changes the public API; tracked in #1"
+        )]
         unsafe {
             std::env::set_var(key, value);
         }
