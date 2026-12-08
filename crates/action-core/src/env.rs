@@ -1,8 +1,11 @@
+//! Environment variables, read from the process environment or an in-memory map.
+
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::sync::Arc;
 
+/// An in-memory environment for tests, usable from several threads.
 #[derive(Debug, Default)]
 pub struct EnvMap {
     inner: Arc<Mutex<HashMap<OsString, OsString>>>,
@@ -21,6 +24,7 @@ where
 }
 
 impl EnvMap {
+    /// Creates an environment holding the variables of `inner`.
     #[must_use]
     pub fn new(inner: HashMap<OsString, OsString>) -> Self {
         let inner = Arc::new(Mutex::new(inner));
@@ -28,6 +32,7 @@ impl EnvMap {
     }
 }
 
+/// Reads environment variables.
 pub trait Read {
     /// Get value from environment.
     ///
@@ -38,6 +43,7 @@ pub trait Read {
         K: AsRef<OsStr>;
 }
 
+/// Sets environment variables.
 pub trait Write {
     /// Set value for environment.
     fn set<K, V>(&self, key: K, value: V)
@@ -67,6 +73,7 @@ impl Write for EnvMap {
     }
 }
 
+/// The environment of the current process.
 #[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OsEnv;
 
@@ -99,7 +106,9 @@ impl Write for OsEnv {
     }
 }
 
+/// Parses environment variable assignments from text.
 pub trait Parse {
+    /// Why the text cannot be parsed.
     type Error: std::error::Error;
 
     /// Parses environment from a string.

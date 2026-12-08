@@ -43,7 +43,12 @@ uuid = { version = "1", features = ["v4"] }
 action-derive = { path = "../action-derive", optional = true }
 
 [dev-dependencies]
+color-eyre.workspace = true
 similar-asserts.workspace = true
+
+[[example]]
+name = "derive"
+required-features = ["derive"]
 
 [lints]
 workspace = true

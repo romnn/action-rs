@@ -1,6 +1,11 @@
+//! Building blocks for a job summary.
+
+/// Environment variable that names the file the job summary is appended to.
 pub const ENV_VAR: &str = "GITHUB_STEP_SUMMARY";
+/// Documentation of job summaries.
 pub const DOCS_URL: &str = "https://docs.github.com/actions/using-workflows/workflow-commands-for-github-actions#adding-a-job-summary";
 
+/// A cell of a summary table.
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub struct TableCell {
     /// Cell content
@@ -14,6 +19,7 @@ pub struct TableCell {
 }
 
 impl TableCell {
+    /// Creates a data cell spanning one row and column.
     #[must_use]
     pub fn new(data: String) -> Self {
         Self {
@@ -22,6 +28,7 @@ impl TableCell {
         }
     }
 
+    /// Creates a header cell spanning one row and column.
     #[must_use]
     pub fn header(data: String) -> Self {
         Self {
@@ -43,6 +50,7 @@ impl Default for TableCell {
     }
 }
 
+/// Size of an image in a summary.
 #[derive(Default, Debug, PartialEq, Eq, Hash, Clone)]
 pub struct ImageOptions {
     /// The width of the image in pixels.
