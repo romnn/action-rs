@@ -61,21 +61,24 @@ pub fn prepare_kv_message(key: &str, value: &str) -> Result<String, ValueError> 
     Ok(format!("{key}<<{delimiter}\n{value}\n{delimiter}"))
 }
 
-/// Sets env variable for this action and future actions in the job.
+/// Exports a variable to the later steps of the job.
+///
+/// The variable is appended to the file `GITHUB_ENV` names in `env`, or issued as the legacy
+/// `set-env` command when the runner provides no such file.
+/// The current process environment stays unchanged, so pass the value on directly, for example
+/// with [`std::process::Command::env`] for a child process.
 ///
 /// # Errors
-/// If the file command fails.
+/// If the value contains the generated delimiter, or appending to the file fails.
 pub fn export_var(
-    env: &(impl env::Read + env::Write),
+    env: &impl env::Read,
     name: impl AsRef<str>,
     value: impl Into<String>,
 ) -> Result<(), CommandError> {
     let value = value.into();
-    env.set(name.as_ref(), &value);
-
-    if env.get("GITHUB_ENV").is_some() {
+    if let Some(path) = env.get("GITHUB_ENV") {
         let message = prepare_kv_message(name.as_ref(), &value)?;
-        issue_file_command("ENV", message)?;
+        append_line(path, &message).map_err(FileCommandError::from)?;
         return Ok(());
     }
 
@@ -90,24 +93,6 @@ pub fn export_var(
 /// Registers a secret which will get masked from logs.
 pub fn set_secret(secret: impl Into<String>) {
     issue(&CommandBuilder::new("add-mask", secret).build());
-}
-
-/// Prepends a path to the `PATH` environment variable.
-///
-/// # Errors
-/// If the paths can not be joined.
-fn prepend_to_path(
-    env: &impl env::Write,
-    path: impl AsRef<Path>,
-) -> Result<(), std::env::JoinPathsError> {
-    if let Some(old_path) = std::env::var_os("PATH") {
-        let paths = [path.as_ref().to_path_buf()]
-            .into_iter()
-            .chain(std::env::split_paths(&old_path));
-        let new_path = std::env::join_paths(paths)?;
-        env.set("PATH", new_path);
-    }
-    Ok(())
 }
 
 /// Reads the inputs an action declares in its manifest, as implemented by the `Action` derive.
@@ -268,11 +253,9 @@ pub enum ValueError {
 /// Failure to issue a file command.
 #[derive(thiserror::Error, Debug)]
 pub enum FileCommandError {
-    /// The `GITHUB_*` variable naming the command file is unset or not valid Unicode.
+    /// The environment names no file for this command.
     #[error("missing env variable for file command {cmd}")]
     Missing {
-        /// Why reading the `GITHUB_*` variable that names the file failed.
-        source: std::env::VarError,
         /// The file command, such as `ENV` or `PATH`.
         cmd: String,
     },
@@ -297,24 +280,32 @@ pub enum CommandError {
     Value(#[from] ValueError),
 }
 
-/// Issue a file command.
+/// Appends `message` to the file of a file command, such as `ENV` or `PATH`.
+///
+/// The file is the one the `GITHUB_*` variable for `command` names in `env`.
 ///
 /// # Errors
-/// When no env variable for the file command exists or writing fails.
+/// When `env` names no file for the command, or appending to it fails.
 pub fn issue_file_command(
+    env: &impl env::Read,
     command: impl AsRef<str>,
     message: impl AsRef<str>,
 ) -> Result<(), FileCommandError> {
-    use std::io::Write;
-    let key = format!("GITHUB_{}", command.as_ref());
-    let file_path = std::env::var(key).map_err(|source| FileCommandError::Missing {
-        source,
-        cmd: command.as_ref().to_string(),
-    })?;
-    let file = std::fs::OpenOptions::new().append(true).open(file_path)?;
-    let mut file = std::io::BufWriter::new(file);
-    writeln!(file, "{}", message.as_ref())?;
+    let command = command.as_ref();
+    let path = env
+        .get(format!("GITHUB_{command}"))
+        .ok_or_else(|| FileCommandError::Missing {
+            cmd: command.to_string(),
+        })?;
+    append_line(path, message.as_ref())?;
     Ok(())
+}
+
+/// Appends `line` and a newline to the existing file at `path`.
+fn append_line(path: impl AsRef<Path>, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+    writeln!(file, "{line}")
 }
 
 /// Failure to add a directory to `PATH`.
@@ -330,23 +321,25 @@ pub enum AddPathError {
     Join(#[from] std::env::JoinPathsError),
 }
 
-/// Prepends a path to the `PATH` environment variable.
+/// Prepends a directory to `PATH` for the later steps of the job.
 ///
-/// Persisted for this action and future actions.
+/// The directory is appended to the file `GITHUB_PATH` names in `env`, or issued as the legacy
+/// `add-path` command when the runner provides no such file.
+/// The `PATH` of the current process stays unchanged, so run a tool from the directory by its full
+/// path.
 ///
 /// # Errors
-/// If the directory cannot be joined into `PATH`, or the file command fails.
-pub fn add_path(
-    env: &(impl env::Read + env::Write),
-    path: impl AsRef<Path>,
-) -> Result<(), AddPathError> {
-    let path_string = path.as_ref().to_string_lossy();
-    prepend_to_path(env, path.as_ref())?;
+/// If the directory contains the path separator, or appending to the file fails.
+pub fn add_path(env: &impl env::Read, path: impl AsRef<Path>) -> Result<(), AddPathError> {
+    let path = path.as_ref();
+    // Rejects a directory that later steps would split into several `PATH` entries.
+    std::env::join_paths([path])?;
 
-    if env.get("GITHUB_PATH").is_some() {
-        issue_file_command("PATH", &path_string)?;
+    let path = path.to_string_lossy();
+    if let Some(file) = env.get("GITHUB_PATH") {
+        append_line(file, &path).map_err(FileCommandError::from)?;
     } else {
-        issue(&CommandBuilder::new("add-path", path_string).build());
+        issue(&CommandBuilder::new("add-path", path).build());
     }
     Ok(())
 }
@@ -530,9 +523,9 @@ pub fn save_state(
     name: impl AsRef<str>,
     value: impl Into<String>,
 ) -> Result<(), CommandError> {
-    if env.get("GITHUB_STATE").is_some() {
+    if let Some(path) = env.get("GITHUB_STATE") {
         let message = prepare_kv_message(name.as_ref(), &value.into())?;
-        issue_file_command("STATE", message)?;
+        append_line(path, &message).map_err(FileCommandError::from)?;
         return Ok(());
     }
 
@@ -564,7 +557,80 @@ pub async fn group<T>(name: impl Into<String>, fut: impl std::future::Future<Out
 #[cfg(test)]
 mod tests {
     use super::CommandBuilder;
+    use crate::env::EnvMap;
     use similar_asserts::assert_eq as sim_assert_eq;
+    use std::path::{Path, PathBuf};
+
+    /// An empty file, as the runner creates for each file command, removed when dropped.
+    struct CommandFile(PathBuf);
+
+    impl CommandFile {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("action-core-{}", uuid::Uuid::new_v4()));
+            std::fs::write(&path, "").expect("create command file");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn contents(&self) -> String {
+            std::fs::read_to_string(&self.0).expect("read command file")
+        }
+    }
+
+    impl Drop for CommandFile {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.0).expect("remove command file");
+        }
+    }
+
+    #[test]
+    fn export_var_appends_to_the_env_file() {
+        let file = CommandFile::new();
+        let env = EnvMap::from_iter([("GITHUB_ENV", file.path())]);
+        super::export_var(&env, "NAME", "value").expect("export variable");
+
+        // A heredoc record: `NAME<<delimiter`, the value, then the delimiter on its own line.
+        let contents = file.contents();
+        let mut lines = contents.lines();
+        let delimiter = lines
+            .next()
+            .and_then(|line| line.strip_prefix("NAME<<"))
+            .expect("record header");
+        sim_assert_eq!(lines.next(), Some("value"));
+        sim_assert_eq!(lines.next(), Some(delimiter));
+        sim_assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn add_path_appends_to_the_path_file() {
+        let file = CommandFile::new();
+        let env = EnvMap::from_iter([("GITHUB_PATH", file.path())]);
+        super::add_path(&env, "/opt/tool/bin").expect("add path");
+        sim_assert_eq!(file.contents(), "/opt/tool/bin\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_path_rejects_the_path_separator() {
+        let file = CommandFile::new();
+        let env = EnvMap::from_iter([("GITHUB_PATH", file.path())]);
+        let result = super::add_path(&env, "/opt/a:/opt/b");
+        assert!(matches!(result, Err(super::AddPathError::Join(_))));
+        sim_assert_eq!(file.contents(), "");
+    }
+
+    #[test]
+    fn issue_file_command_needs_a_file() {
+        let env = EnvMap::default();
+        let result = super::issue_file_command(&env, "OUTPUT", "name=value");
+        assert!(matches!(
+            result,
+            Err(super::FileCommandError::Missing { cmd }) if cmd == "OUTPUT"
+        ));
+    }
 
     #[test]
     fn command_without_properties() {
