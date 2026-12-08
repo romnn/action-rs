@@ -10,9 +10,10 @@
 
 ## v0.0.13
 
-- **Input names map to uppercase environment variables**, as the runner sets them: `my-input` is
-  read from `INPUT_MY-INPUT`.
-- **A name that already starts with `INPUT_` no longer gets a second prefix** on Unix.
+- **Input names are ASCII-uppercased again**, so `my-input` is read from `INPUT_MY-INPUT`.
+  Spaces in a name are still not replaced with `_`.
+- **A name that already starts with `INPUT_` keeps the rest of its name** on Unix, instead of
+  turning into `INPUT_INPUT_`.
 
 ## v0.0.12
 
@@ -22,7 +23,9 @@
 
 - **Breaking: the `serde` feature of `action-core` is removed**, together with
   `EnvMap::from_reader` and its `FromStr` implementation.
-- **`EnvMap` collects from any pair of `Into<OsString>` keys and values.**
+- **Breaking: `EnvMap` collects from any pair of `Into<OsString>` keys and values**, so a call
+  that relied on inferring `OsString` from `.into()`, such as
+  `EnvMap::from_iter([("A".into(), "a".into())])`, needs its types spelled out.
 
 ## v0.0.10
 
@@ -30,55 +33,80 @@
 
 ## v0.0.9
 
-- **Inputs parse as `usize`**, with `ParseError::Int` for invalid values.
+The first release that publishes every crate, and the first `action-core` release with the
+changes of v0.0.8.
+
+- **Inputs parse as `usize`.**
+- **Breaking: `input::ParseError` gains the `Int` variant and no longer implements `Hash`.**
 
 ## v0.0.8
 
+Published only `action-io`, `action-model` and `action-tool-cache`.
+
 - **Breaking: `action-core` is split into the `env`, `input`, `summary` and `utils` modules.**
   Environment access goes through the `env::Read` and `env::Write` traits, implemented by
-  `env::OsEnv` for the process and `env::EnvMap` for tests, and values are `OsString`s.
+  `env::OsEnv` for the process and `env::EnvMap` for tests, and `Read::get` returns an
+  `Option<OsString>`.
+  `env::Env` and `env::ENV` are removed.
 - **Breaking: inputs are read through the `GetInput`, `ParseInput` and `SetInput` traits** on any
   environment, replacing `get_input`, `get_input_from`, `get_raw_input` and
   `get_multiline_input`.
-  `input_env_var` is now `input::env_var_name`.
-- **Breaking: `export_var`, `add_path` and `save_state` take the environment to update.**
-- **The crates use the 2024 edition**, and the placeholder crates are published again.
+  Custom input types implement `input::Parse`, which takes an `OsString`.
+- **Breaking: `input_env_var` is now `input::env_var_name`, which no longer uppercases the name**
+  or replaces its spaces, so `my-input` is looked up as `INPUT_my-input`.
+- **Breaking: `export_var`, `add_path` and `save_state` take the environment to use.**
+- **`action-core` no longer compiles on Windows.**
+- **The crates use the 2024 edition**, and `action-model` is added as a placeholder.
 
 ## v0.0.7
 
+Published only `action-core` and `action-derive`.
+
 - **The `Action` derive generates working code for `action-core`.**
-  `Parse::parse()` reads the process environment, and `Parse::parse_from` reads any environment.
+- **Breaking: `Parse::parse()` reads the process environment, and `Parse::parse_from(&env)` reads
+  any environment.**
+  Calls of `Parse::parse(&env)` become `Parse::parse_from(&env)`, and implementations provide
+  `parse_from`.
 - **An example shows the derive on an `action.yml` manifest.**
 
 ## v0.0.6
 
-- **`action-derive` shares the version of `action-core`**, which re-exports it behind the
-  `derive` feature.
+The first release of `action-core`, published together with `action-derive`, which it re-exports
+behind its `derive` feature.
 
 ## v0.0.5
 
-- No user-facing changes.
+Not published.
 
 ## v0.0.4
 
-- **The placeholder crates are no longer published.**
+Not published.
+The placeholder crates stay unpublished until v0.0.8.
 
 ## v0.0.3
 
-- No user-facing changes.
+Published only `action-artifact`, `action-github`, `action-glob`, `action-http-client` and
+`action-io`, with no user-facing changes.
 
 ## v0.0.2
 
-- **Breaking: the environment and summary types lose their prefixes**: `ReadEnv`, `WriteEnv` and
-  `ParseEnv` are `env::Read`, `env::Write` and `env::Parse`, `StdEnv` is `env::Std`, and
-  `SummaryTableCell` and `SummaryImageOptions` are `summary::TableCell` and
-  `summary::ImageOptions`.
-- **Breaking: `export_var` returns `CommandError`**, and `set_secret` and `export_var` take
+Published only `action-artifact`, `action-exec`, `action-github`, `action-glob` and `action-io`,
+the placeholders for the rest of the GitHub Actions toolkit.
+`action-core` received these changes, but they first reached crates.io in v0.0.6:
+
+- **Breaking: the environment and summary items lose their prefixes**: `ReadEnv`, `WriteEnv` and
+  `ParseEnv` are `env::Read`, `env::Write` and `env::Parse`, `StdEnv` is `env::Std`, the summary
+  constants drop `SUMMARY_`, and `SummaryTableCell` and `SummaryImageOptions` are
+  `summary::TableCell` and `summary::ImageOptions`.
+  `Env` is no longer re-exported at the crate root, and `Env::from_str` is its `FromStr`
+  implementation.
+- **Breaking: `issue` takes `&Command`, `export_var` and `save_state` return `CommandError`**, and
+  `CommandBuilder`, `issue_level`, the group helpers, `set_secret` and `export_var` take
   `Into<String>` values.
 - **Breaking: `add_path` returns `AddPathError` when the file command fails** instead of
   panicking, and `append_to_path` is no longer public.
+- **An explicitly empty input counts as unset.**
 
 ## v0.0.1
 
-- **First release** of `action-core`, the `Action` derive and placeholder crates for the rest of
-  the GitHub Actions toolkit.
+Published only `action-derive`, the `Action` derive for the not yet published `action-core`.
