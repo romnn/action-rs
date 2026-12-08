@@ -146,7 +146,7 @@ fn parses_a_composite_action() {
 #[test]
 fn parses_a_docker_action() {
     let manifest = Manifest::from_path(fixture("docker.yml")).expect("parse manifest");
-    // Unquoted scalars in `args` and `env` read as the strings the runner passes on.
+    // Unquoted scalars in `args` and `env` read as their text, such as `2` and `false`.
     let expected = Runs::Docker(Docker {
         image: "Dockerfile".to_string(),
         args: vec![
@@ -161,6 +161,8 @@ fn parses_a_docker_action() {
         entrypoint: Some("/entrypoint.sh".to_string()),
         pre_entrypoint: Some("/setup.sh".to_string()),
         post_entrypoint: Some("/cleanup.sh".to_string()),
+        pre_if: Some("runner.os == 'linux'".to_string()),
+        post_if: Some("always()".to_string()),
     });
     sim_assert_eq!(manifest.runs, expected);
     sim_assert_eq!(
@@ -169,7 +171,6 @@ fn parses_a_docker_action() {
     );
 }
 
-/// The manifest of the `derive` example of `action-core` parses as the derive reads it.
 #[test]
 fn parses_the_derive_example_manifest() {
     let path: PathBuf = [

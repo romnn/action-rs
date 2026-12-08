@@ -140,6 +140,9 @@ pub struct Output {
 pub struct Branding {
     /// The name of the [Feather] icon on the badge, such as `box`.
     ///
+    /// Kept as text rather than a closed set: GitHub allows a long subset of Feather icons that
+    /// changes over time, so the model does not check the name.
+    ///
     /// [Feather]: https://feathericons.com/
     pub icon: Option<String>,
     /// The background color of the badge.
@@ -174,39 +177,13 @@ pub enum Color {
 mod tests {
     use super::{Error, Manifest};
     use similar_asserts::assert_eq as sim_assert_eq;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::path::PathBuf;
 
-    /// A file in the temporary directory, removed when dropped.
-    struct TempFile(PathBuf);
-
-    impl TempFile {
-        fn new(contents: &str) -> Self {
-            let path = unique_temp_path();
-            std::fs::write(&path, contents).expect("create temporary file");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempFile {
-        fn drop(&mut self) {
-            let removed = std::fs::remove_file(&self.0);
-            // A second panic while a failed test unwinds would abort and hide its message.
-            if !std::thread::panicking() {
-                removed.expect("remove temporary file");
-            }
-        }
-    }
-
-    /// A path in the temporary directory that no other test, nor test process, uses.
-    fn unique_temp_path() -> PathBuf {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-        let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("action-model-{}-{count}", std::process::id()))
+    /// A path inside the crate's test fixtures.
+    fn fixture(name: &str) -> PathBuf {
+        [env!("CARGO_MANIFEST_DIR"), "tests", "fixtures", name]
+            .iter()
+            .collect()
     }
 
     #[test]
@@ -251,7 +228,7 @@ mod tests {
 
     #[test]
     fn names_a_file_that_cannot_be_read() {
-        let path = unique_temp_path();
+        let path = fixture("missing.yml");
         let err = Manifest::from_path(&path).expect_err("the file does not exist");
         let Error::Read {
             path: err_path,
@@ -266,16 +243,16 @@ mod tests {
 
     #[test]
     fn names_a_file_that_is_not_a_manifest() {
-        let file = TempFile::new("{name: a, description: b, runs: {using: python, main: x}}");
-        let err = Manifest::from_path(file.path()).expect_err("`python` is not a runtime");
+        let file = fixture("unknown-using.yml");
+        let err = Manifest::from_path(&file).expect_err("`python` is not a runtime");
         sim_assert_eq!(
             err.to_string(),
-            format!("failed to parse action manifest {}", file.path().display())
+            format!("failed to parse action manifest {}", file.display())
         );
         let Error::Parse { path, source } = err else {
             panic!("expected a parse error, got {err:?}");
         };
-        sim_assert_eq!(path, file.path());
+        sim_assert_eq!(path, file);
         // The cause names the offending key and its position, so the derive's compile error can.
         let cause = source.to_string();
         assert!(

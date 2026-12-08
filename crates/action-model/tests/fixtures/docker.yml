@@ -18,6 +18,8 @@ runs:
   pre-entrypoint: /setup.sh
   entrypoint: /entrypoint.sh
   post-entrypoint: /cleanup.sh
+  pre-if: runner.os == 'linux'
+  post-if: always()
 branding:
   icon: terminal
   color: gray-dark

@@ -79,6 +79,14 @@ pub struct Docker {
     pub pre_entrypoint: Option<String>,
     /// An entrypoint to run at the end of the job, after `entrypoint`.
     pub post_entrypoint: Option<String>,
+    /// The condition for running `pre_entrypoint`, such as `runner.os == 'linux'`.
+    ///
+    /// The runner runs `pre_entrypoint` when it is unset.
+    pub pre_if: Option<String>,
+    /// The condition for running `post_entrypoint`, such as `always()`.
+    ///
+    /// The runner runs `post_entrypoint` when it is unset.
+    pub post_if: Option<String>,
 }
 
 /// The keys of every form of `runs`, read in one pass and then checked by `using`.
@@ -124,6 +132,7 @@ impl<'de> serde::Deserialize<'de> for Using {
             "docker" => Ok(Self::Docker),
             other => other
                 .strip_prefix("node")
+                .filter(|major| !major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|major| major.parse().ok())
                 .map(|major| Self::Node(Node { major }))
                 .ok_or_else(|| {
@@ -155,26 +164,75 @@ impl TryFrom<RawRuns> for Runs {
             pre_entrypoint,
             post_entrypoint,
         } = runs;
-        let missing = |key: &str| format!("missing field `{key}` in `runs`");
+        // Keys of every runtime, so each form can reject the keys of the others as the runner's
+        // schema does.
+        let present = [
+            ("main", main.is_some()),
+            ("pre", pre.is_some()),
+            ("pre-if", pre_if.is_some()),
+            ("post", post.is_some()),
+            ("post-if", post_if.is_some()),
+            ("steps", steps.is_some()),
+            ("image", image.is_some()),
+            ("args", !args.is_empty()),
+            ("env", !env.is_empty()),
+            ("entrypoint", entrypoint.is_some()),
+            ("pre-entrypoint", pre_entrypoint.is_some()),
+            ("post-entrypoint", post_entrypoint.is_some()),
+        ];
+        let (kind, allowed): (&str, &[&str]) = match using {
+            Using::Node(_) => (
+                "a JavaScript",
+                &["main", "pre", "pre-if", "post", "post-if"],
+            ),
+            Using::Composite => ("a composite", &["steps"]),
+            Using::Docker => (
+                "a Docker",
+                &[
+                    "image",
+                    "args",
+                    "env",
+                    "entrypoint",
+                    "pre-entrypoint",
+                    "post-entrypoint",
+                    "pre-if",
+                    "post-if",
+                ],
+            ),
+        };
+        if let Some((key, _)) = present
+            .iter()
+            .find(|(key, present)| *present && !allowed.contains(key))
+        {
+            return Err(format!("`{key}` is not allowed in `runs` of {kind} action"));
+        }
+        // A required value that is missing or empty.
+        let required = |key: &str, value: Option<String>| {
+            value
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("missing field `{key}` in `runs`"))
+        };
+
         let node = match using {
             Using::Composite => {
-                let steps = steps.ok_or_else(|| missing("steps"))?;
+                let steps = steps.ok_or_else(|| "missing field `steps` in `runs`".to_string())?;
                 return Ok(Self::Composite(Composite { steps }));
             }
             Using::Docker => {
-                let image = image.ok_or_else(|| missing("image"))?;
                 return Ok(Self::Docker(Docker {
-                    image,
+                    image: required("image", image)?,
                     args,
                     env,
                     entrypoint,
                     pre_entrypoint,
                     post_entrypoint,
+                    pre_if,
+                    post_if,
                 }));
             }
             Using::Node(node) => node,
         };
-        let main = main.ok_or_else(|| missing("main"))?;
+        let main = required("main", main)?;
         Ok(Self::JavaScript(JavaScript {
             using: node,
             main,
@@ -203,6 +261,32 @@ mod tests {
     fn rejects_an_unknown_using() {
         let error = runs_error("{using: python, main: main.py}");
         assert!(error.contains("unknown `using` value `python`"), "{error}");
+    }
+
+    #[test]
+    fn rejects_a_malformed_node_version() {
+        let error = runs_error("{using: node+24, main: index.js}");
+        assert!(error.contains("unknown `using` value `node+24`"), "{error}");
+    }
+
+    #[test]
+    fn rejects_keys_of_another_runtime() {
+        let error = runs_error("{using: node24, main: index.js, image: Dockerfile}");
+        assert!(
+            error.contains("`image` is not allowed in `runs` of a JavaScript action"),
+            "{error}"
+        );
+        let error = runs_error("{using: docker, image: Dockerfile, main: index.js}");
+        assert!(
+            error.contains("`main` is not allowed in `runs` of a Docker action"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_an_empty_entry_point() {
+        let error = runs_error("{using: node24, main: ''}");
+        assert!(error.contains("missing field `main` in `runs`"), "{error}");
     }
 
     #[test]
@@ -241,7 +325,7 @@ mod tests {
             "missing field `steps` in `runs`"
         );
         sim_assert_eq!(
-            runs_error("{using: docker, main: index.js}"),
+            runs_error("{using: docker}"),
             "missing field `image` in `runs`"
         );
     }

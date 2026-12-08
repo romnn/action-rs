@@ -5,8 +5,9 @@
 - **`action_model::Manifest` models an action's metadata file**, `action.yml` or `action.yaml`,
   parsed from a string with `str::parse` or from a file with `Manifest::from_path`.
   It keeps inputs and outputs in manifest order, types `runs` as a JavaScript, composite or Docker
-  action, and types the branding color and the Node.js version of `using`, which accepts any
-  `nodeN` in any case, as the runner does.
+  action, and types the branding color and the Node.js version of `using`.
+  `using` is compared without regard to case as the runner does, and any `nodeN` is read so a
+  manifest for a runtime newer than the model still parses.
 - **Breaking: the placeholder `add` function of `action-model` is removed.**
 - **Breaking: the `Action` derive reads its manifest with `action-model`**, so a manifest without
   `runs`, with an unknown `using`, or with a branding color GitHub does not offer is a compile
