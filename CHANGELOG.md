@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`action-glob` ports `@actions/glob`**: `action_glob::Globber` finds the paths that match
+  multi-line patterns with `*`, `?`, `[...]` and `**`, `!` negation, `#` comments and `~`, either
+  all at once with `glob` or one at a time with `walk`.
+  `action_glob::hash_files` computes the hash of the `hashFiles()` expression of a workflow.
+- **Breaking: the placeholder `add` function of `action-glob` is removed.**
 - **`action_model::Manifest` models an action's metadata file**, `action.yml` or `action.yaml`,
   parsed from a string with `str::parse` or from a file with `Manifest::from_path`.
   It keeps inputs and outputs in manifest order, types `runs` as a JavaScript, composite or Docker
