@@ -6,10 +6,12 @@
   legacy `set-output` command.
 - **Breaking: inputs are trimmed of surrounding whitespace**, as `getInput` of `@actions/core`
   does by default, so an input of only whitespace reads as unset.
-- **Breaking: `input::get_multiline` trims each line and leaves out empty lines**, as
-  `getMultilineInput` of `@actions/core` does.
+  The defaults the `Action` derive falls back to are trimmed the same way.
+- **Breaking: `input::get_multiline` trims each line and leaves out blank lines**, where
+  `getMultilineInput` of `@actions/core` keeps a line of only whitespace as an empty one.
 - **`ParseInput::parse_required_input` parses an input that must be set**, returning
   `RequiredInputError::Missing` when it is not.
+  Unlike `@actions/core`, an input of only whitespace counts as not set.
 - **`summary::Summary` builds a job summary** from headings, lists, tables, code blocks, images
   and other elements, and writes it to the file `GITHUB_STEP_SUMMARY` names, while
   `summary::clear` empties that file.
@@ -17,6 +19,10 @@
 - **`action_github::context::Context` reads the context of a workflow run**: its event payload,
   ref, run numbers and API URLs, and the repository and issue number it is about.
 - **Breaking: the placeholder `add` function of `action-github` is removed.**
+- **File commands end each record with the platform line ending**, so a value ending in `\r`
+  keeps it on Windows, and an empty `GITHUB_*` variable selects the legacy command as it does
+  in `@actions/core`.
+- **Breaking: `FileCommandError::Io` names the command file that cannot be written.**
 - **Breaking: the `Action` derive names an input's function in `snake_case` and its variant in
   `UpperCamelCase`, keeping keywords as raw identifiers**, so `registryToken` becomes
   `registry_token()`, `HTTP-token` becomes `HttpToken`, and `type` becomes `r#type()` instead of

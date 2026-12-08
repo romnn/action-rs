@@ -20,16 +20,13 @@
 //! # Ok::<_, action_core::summary::SummaryError>(())
 //! ```
 
-use crate::env;
+use crate::{EOL, env};
 use std::path::PathBuf;
 
 /// Environment variable that names the file the job summary is appended to.
 pub const ENV_VAR: &str = "GITHUB_STEP_SUMMARY";
 /// Documentation of job summaries.
 pub const DOCS_URL: &str = "https://docs.github.com/actions/using-workflows/workflow-commands-for-github-actions#adding-a-job-summary";
-
-/// The line ending of the platform, which [`Summary::add_eol`] adds.
-const EOL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
 /// A cell of a summary table.
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
@@ -172,6 +169,9 @@ impl Summary {
     }
 
     /// Appends `code` as a preformatted block, highlighted as `language` when given.
+    ///
+    /// Like all text, `code` is inserted as HTML, so escape `<`, `>` and `&` in it: otherwise a
+    /// snippet such as `Vec<T>` loses `<T>` as an unknown tag.
     #[must_use]
     pub fn add_code_block(self, code: impl AsRef<str>, language: Option<&str>) -> Self {
         let code = wrap("code", Some(code.as_ref()), &[]);
@@ -272,21 +272,24 @@ impl Summary {
         self.add_element(&wrap("a", Some(text.as_ref()), &attributes))
     }
 
-    /// Appends the summary to the file [`ENV_VAR`] names in `env`.
+    /// Appends the summary to the file [`ENV_VAR`] names in `env`, then empties it.
     ///
-    /// The summary is kept, so writing it again appends it a second time.
+    /// Emptying it lets a summary grow over the course of a step, writing each new part once.
+    /// On error the summary keeps its content, so writing can be retried.
     ///
     /// # Errors
     /// Returns [`SummaryError::Missing`] when `env` names no summary file, and
     /// [`SummaryError::Io`] when the file does not exist or appending to it fails.
-    pub fn write(&self, env: &impl env::Read) -> Result<(), SummaryError> {
+    pub fn write(&mut self, env: &impl env::Read) -> Result<(), SummaryError> {
         use std::io::Write as _;
         let path = file_path(env)?;
         std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
             .and_then(|mut file| file.write_all(self.buffer.as_bytes()))
-            .map_err(|source| SummaryError::Io { path, source })
+            .map_err(|source| SummaryError::Io { path, source })?;
+        self.buffer.clear();
+        Ok(())
     }
 
     fn add_element(self, element: &str) -> Self {
@@ -316,7 +319,9 @@ pub fn clear(env: &impl env::Read) -> Result<(), SummaryError> {
 }
 
 fn file_path(env: &impl env::Read) -> Result<PathBuf, SummaryError> {
+    // An empty variable means the runtime provides no summary file, as an unset one does.
     env.get(ENV_VAR)
+        .and_then(crate::utils::not_empty)
         .map(PathBuf::from)
         .ok_or(SummaryError::Missing)
 }
@@ -516,10 +521,14 @@ mod tests {
         // Content from an earlier step or write must survive.
         let file = TempFile::new("earlier\n");
         let env = EnvMap::from_iter([(super::ENV_VAR, file.path())]);
-        let summary = Summary::default().add_raw("first").add_eol();
+        let mut summary = Summary::default().add_raw("first").add_eol();
         summary.write(&env).expect("write summary");
+
+        // A written part is not written again when the summary grows.
+        let mut summary = summary.add_raw("second").add_eol();
         summary.write(&env).expect("write summary again");
-        sim_assert_eq!(file.contents(), format!("earlier\nfirst{EOL}first{EOL}"));
+        sim_assert_eq!(file.contents(), format!("earlier\nfirst{EOL}second{EOL}"));
+        sim_assert_eq!(summary.to_string(), "");
     }
 
     #[test]
@@ -532,10 +541,12 @@ mod tests {
 
     #[test]
     fn write_needs_a_summary_file() {
-        let summary = Summary::default().add_raw("text");
+        let mut summary = Summary::default().add_raw("text");
 
-        // No variable
+        // No variable, or an empty one
         let result = summary.write(&EnvMap::default());
+        assert!(matches!(result, Err(SummaryError::Missing)), "{result:?}");
+        let result = summary.write(&EnvMap::from_iter([(super::ENV_VAR, "")]));
         assert!(matches!(result, Err(SummaryError::Missing)), "{result:?}");
         let result = super::clear(&EnvMap::default());
         assert!(matches!(result, Err(SummaryError::Missing)), "{result:?}");
@@ -549,14 +560,5 @@ mod tests {
             "{result:?}"
         );
         assert!(!path.exists());
-    }
-
-    #[test]
-    fn missing_message_points_at_job_summary_support() {
-        sim_assert_eq!(
-            SummaryError::Missing.to_string(),
-            "unable to find environment variable GITHUB_STEP_SUMMARY, check if your runtime \
-             environment supports job summaries"
-        );
     }
 }

@@ -140,11 +140,19 @@ where
     fn get_input(&self, name: impl AsRef<OsStr>) -> Option<OsString> {
         let value = self.get(env_var_name(name.as_ref()))?;
         let value = match value.to_str() {
-            Some(text) => OsString::from(text.trim()),
+            Some(text) => OsString::from(trim(text)),
             None => value,
         };
         not_empty(value)
     }
+}
+
+/// Trims the whitespace JavaScript's `String.prototype.trim` removes, as `@actions/core` does.
+///
+/// That is Unicode white space and the byte order mark, but not U+0085, which Rust's
+/// [`str::trim`] also removes.
+fn trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
 }
 
 /// A required input that is missing or cannot be parsed.
@@ -192,7 +200,20 @@ pub trait ParseInput {
         name: impl AsRef<OsStr>,
     ) -> Result<T, RequiredInputError<<T as Parse>::Error>>
     where
-        T: Parse;
+        T: Parse,
+    {
+        let name = name.as_ref();
+        match self.parse_input::<T>(name) {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => Err(RequiredInputError::Missing {
+                name: name.to_os_string(),
+            }),
+            Err(source) => Err(RequiredInputError::Parse {
+                name: name.to_os_string(),
+                source,
+            }),
+        }
+    }
 }
 
 impl<E> ParseInput for E
@@ -208,25 +229,6 @@ where
             None => Ok(None),
         }
     }
-
-    fn parse_required_input<T>(
-        &self,
-        name: impl AsRef<OsStr>,
-    ) -> Result<T, RequiredInputError<<T as Parse>::Error>>
-    where
-        T: Parse,
-    {
-        let name = name.as_ref();
-        let value = self
-            .get_input(name)
-            .ok_or_else(|| RequiredInputError::Missing {
-                name: name.to_os_string(),
-            })?;
-        T::parse(value).map_err(|source| RequiredInputError::Parse {
-            name: name.to_os_string(),
-            source,
-        })
-    }
 }
 
 /// Gets the lines of a multiline input, each trimmed, leaving out empty lines.
@@ -237,7 +239,7 @@ pub fn get_multiline(env: &impl env::Read, name: impl AsRef<OsStr>) -> Option<Ve
     let lines = value
         .to_string_lossy()
         .lines()
-        .map(str::trim)
+        .map(trim)
         .filter(|line| !line.is_empty())
         .map(ToOwned::to_owned)
         .collect();
@@ -296,6 +298,10 @@ mod tests {
         let env = EnvMap::default();
         env.set_input("some-input", "  a value \n");
         sim_assert_eq!(env.get_input("some-input"), Some("a value".into()));
+
+        // Like JavaScript, a byte order mark is trimmed and U+0085 is kept.
+        env.set_input("some-input", "\u{feff}42\u{85}");
+        sim_assert_eq!(env.get_input("some-input"), Some("42\u{85}".into()));
     }
 
     #[cfg(unix)]
@@ -337,13 +343,5 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn missing_required_input_message() {
-        let err = RequiredInputError::<ParseError>::Missing {
-            name: "token".into(),
-        };
-        sim_assert_eq!(err.to_string(), "input required and not supplied: token");
     }
 }

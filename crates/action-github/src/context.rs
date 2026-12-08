@@ -40,7 +40,7 @@ pub struct Context {
     /// The webhook payload of the event that triggered the run, read from the file
     /// `GITHUB_EVENT_PATH` names.
     ///
-    /// An empty object when the variable is unset.
+    /// An empty object when the variable is unset or names a file that does not exist.
     pub payload: Value,
     /// The name of the event that triggered the run, such as `push`, from `GITHUB_EVENT_NAME`.
     pub event_name: Option<String>,
@@ -120,7 +120,7 @@ pub enum ContextError {
         value: String,
     },
 
-    /// The event payload file cannot be read, for example because it does not exist.
+    /// The event payload file exists but cannot be read.
     #[error("failed to read event payload {path}")]
     ReadPayload {
         /// The payload file.
@@ -168,9 +168,10 @@ impl Context {
     /// `GITHUB_EVENT_PATH` names a file that cannot be read or is not JSON, and another variant
     /// when a variable is set to a value of the wrong kind.
     pub fn from_env(env: &impl env::Read) -> Result<Self, ContextError> {
-        let payload = match var(env, "GITHUB_EVENT_PATH")? {
+        // A native path, which need not be Unicode to be opened.
+        let payload = match env.get("GITHUB_EVENT_PATH").and_then(not_empty) {
             Some(path) => read_payload(PathBuf::from(path))?,
-            None => Value::Object(serde_json::Map::new()),
+            None => empty_payload(),
         };
         let ref_type = var(env, "GITHUB_REF_TYPE")?
             .map(|value| match value.as_str() {
@@ -277,12 +278,25 @@ fn number(env: &impl env::Read, name: &'static str) -> Result<Option<u64>, Conte
         .transpose()
 }
 
+/// Reads the payload file, or returns an empty payload when it does not exist.
+///
+/// Some self-hosted runners set `GITHUB_EVENT_PATH` without providing the file, and the rest of
+/// the context is still useful there, so a missing file is reported on stdout as `@actions/github`
+/// does, rather than failing.
 fn read_payload(path: PathBuf) -> Result<Value, ContextError> {
     let contents = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            action_core::info!("GITHUB_EVENT_PATH {} does not exist", path.display());
+            return Ok(empty_payload());
+        }
         Err(source) => return Err(ContextError::ReadPayload { path, source }),
     };
     serde_json::from_str(&contents).map_err(|source| ContextError::ParsePayload { path, source })
+}
+
+fn empty_payload() -> Value {
+    Value::Object(serde_json::Map::new())
 }
 
 #[cfg(test)]
@@ -448,8 +462,22 @@ mod tests {
     }
 
     #[test]
-    fn from_env_rejects_a_missing_payload_file() {
+    fn from_env_without_the_payload_file() {
+        // A runner that names a payload file without providing it still yields the context.
         let path = std::env::temp_dir().join(format!("action-github-{}", uuid::Uuid::new_v4()));
+        let env = EnvMap::from_iter([
+            ("GITHUB_EVENT_PATH", path.as_os_str()),
+            ("GITHUB_RUN_ID", "42".as_ref()),
+        ]);
+        let context = Context::from_env(&env).expect("read context");
+        sim_assert_eq!(context.payload, serde_json::json!({}));
+        sim_assert_eq!(context.run_id, Some(42));
+    }
+
+    #[test]
+    fn from_env_rejects_an_unreadable_payload_file() {
+        // A directory exists but cannot be read as a file.
+        let path = std::env::temp_dir();
         let env = EnvMap::from_iter([("GITHUB_EVENT_PATH", &path)]);
         let result = Context::from_env(&env);
         assert!(

@@ -13,8 +13,11 @@ pub mod utils;
 #[cfg(test)]
 mod test_support;
 
+/// The line ending of the platform, which the runner expects in file commands and summaries.
+const EOL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(feature = "derive")]
 pub use action_derive::Action;
@@ -62,7 +65,7 @@ pub fn prepare_kv_message(key: &str, value: &str) -> Result<String, ValueError> 
     if value.contains(&delimiter) {
         return Err(ValueError::ContainsDelimiter { delimiter });
     }
-    Ok(format!("{key}<<{delimiter}\n{value}\n{delimiter}"))
+    Ok(format!("{key}<<{delimiter}{EOL}{value}{EOL}{delimiter}"))
 }
 
 /// Exports a variable to the later steps of the job.
@@ -80,9 +83,9 @@ pub fn export_var(
     value: impl Into<String>,
 ) -> Result<(), CommandError> {
     let value = value.into();
-    if let Some(path) = env.get("GITHUB_ENV") {
+    if let Some(path) = file_command_path(env, "GITHUB_ENV") {
         let message = prepare_kv_message(name.as_ref(), &value)?;
-        append_line(path, &message).map_err(FileCommandError::from)?;
+        append_line(path, &message)?;
         return Ok(());
     }
 
@@ -107,9 +110,9 @@ pub fn set_output(
     value: impl Into<String>,
 ) -> Result<(), CommandError> {
     let value = value.into();
-    if let Some(path) = env.get("GITHUB_OUTPUT") {
+    if let Some(path) = file_command_path(env, "GITHUB_OUTPUT") {
         let message = prepare_kv_message(name.as_ref(), &value)?;
-        append_line(path, &message).map_err(FileCommandError::from)?;
+        append_line(path, &message)?;
         return Ok(());
     }
 
@@ -293,9 +296,15 @@ pub enum FileCommandError {
         /// The file command, such as `ENV` or `PATH`.
         cmd: String,
     },
-    /// Appending to the command file failed.
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
+    /// Appending to the command file failed, for example because it does not exist.
+    #[error("failed to append to file command file {}", .path.display())]
+    Io {
+        /// The command file.
+        path: PathBuf,
+        /// Why appending failed.
+        #[source]
+        source: std::io::Error,
+    },
 
     /// The message cannot be written as a file command.
     #[error(transparent)]
@@ -326,22 +335,29 @@ pub fn issue_file_command(
     message: impl AsRef<str>,
 ) -> Result<(), FileCommandError> {
     let command = command.as_ref();
-    let path = env
-        .get(format!("GITHUB_{command}"))
-        .ok_or_else(|| FileCommandError::Missing {
+    let path = file_command_path(env, format!("GITHUB_{command}")).ok_or_else(|| {
+        FileCommandError::Missing {
             cmd: command.to_string(),
-        })?;
-    append_line(path, message.as_ref())?;
-    Ok(())
+        }
+    })?;
+    append_line(path, message.as_ref())
 }
 
-/// Appends `line` and a newline to the existing file at `path`.
-fn append_line(path: impl AsRef<Path>, line: &str) -> std::io::Result<()> {
+/// Returns the file `env` names in `var`, treating an empty value as no file, as the runner does.
+fn file_command_path(env: &impl env::Read, var: impl AsRef<std::ffi::OsStr>) -> Option<PathBuf> {
+    env.get(var).and_then(utils::not_empty).map(PathBuf::from)
+}
+
+/// Appends `line` and the platform line ending to the existing file at `path`.
+fn append_line(path: PathBuf, line: &str) -> Result<(), FileCommandError> {
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-    // Write the record and its newline from one buffer, so another append can only land between
-    // them if the OS accepts the record in parts.
-    file.write_all(format!("{line}\n").as_bytes())
+    // Write the record and its line ending from one buffer, so another append can only land
+    // between them if the OS accepts the record in parts.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(format!("{line}{EOL}").as_bytes()))
+        .map_err(|source| FileCommandError::Io { path, source })
 }
 
 /// Failure to add a directory to `PATH`.
@@ -374,8 +390,8 @@ pub fn add_path(env: &impl env::Read, path: impl AsRef<Path>) -> Result<(), AddP
     std::env::join_paths([path])?;
 
     let path = path.to_string_lossy();
-    if let Some(file) = env.get("GITHUB_PATH") {
-        append_line(file, &path).map_err(FileCommandError::from)?;
+    if let Some(file) = file_command_path(env, "GITHUB_PATH") {
+        append_line(file, &path)?;
     } else {
         issue(&CommandBuilder::new("add-path", path).build());
     }
@@ -561,9 +577,9 @@ pub fn save_state(
     name: impl AsRef<str>,
     value: impl Into<String>,
 ) -> Result<(), CommandError> {
-    if let Some(path) = env.get("GITHUB_STATE") {
+    if let Some(path) = file_command_path(env, "GITHUB_STATE") {
         let message = prepare_kv_message(name.as_ref(), &value.into())?;
-        append_line(path, &message).map_err(FileCommandError::from)?;
+        append_line(path, &message)?;
         return Ok(());
     }
 
@@ -594,7 +610,7 @@ pub async fn group<T>(name: impl Into<String>, fut: impl std::future::Future<Out
 
 #[cfg(test)]
 mod tests {
-    use super::CommandBuilder;
+    use super::{CommandBuilder, CommandError, EOL, FileCommandError};
     use crate::env::EnvMap;
     use crate::test_support::TempFile;
     use similar_asserts::assert_eq as sim_assert_eq;
@@ -616,6 +632,38 @@ mod tests {
         sim_assert_eq!(lines.next(), Some("value"));
         sim_assert_eq!(lines.next(), Some(delimiter));
         sim_assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn set_output_keeps_a_trailing_carriage_return() {
+        // The record ends with the platform line ending after the value's own `\r`, so the
+        // runner on Windows does not take the `\r` for part of the record separator.
+        let file = TempFile::new("");
+        let env = EnvMap::from_iter([("GITHUB_OUTPUT", file.path())]);
+        super::set_output(&env, "progress", "50%\r").expect("set output");
+        assert!(file.contents().contains(&format!("50%\r{EOL}")));
+    }
+
+    #[test]
+    fn set_output_treats_an_empty_variable_as_no_file() {
+        // An empty `GITHUB_OUTPUT` selects the legacy command rather than opening an empty path.
+        let env = EnvMap::from_iter([("GITHUB_OUTPUT", "")]);
+        super::set_output(&env, "name", "value").expect("set output");
+    }
+
+    #[test]
+    fn set_output_names_a_missing_file() {
+        let path = std::env::temp_dir().join(format!("action-core-{}", uuid::Uuid::new_v4()));
+        let env = EnvMap::from_iter([("GITHUB_OUTPUT", &path)]);
+        let result = super::set_output(&env, "name", "value");
+        assert!(
+            matches!(
+                &result,
+                Err(CommandError::File(FileCommandError::Io { path: err_path, .. }))
+                    if *err_path == path
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -644,7 +692,10 @@ mod tests {
         let file = TempFile::new("/opt/earlier/bin\n");
         let env = EnvMap::from_iter([("GITHUB_PATH", file.path())]);
         super::add_path(&env, "/opt/tool/bin").expect("add path");
-        sim_assert_eq!(file.contents(), "/opt/earlier/bin\n/opt/tool/bin\n");
+        sim_assert_eq!(
+            file.contents(),
+            format!("/opt/earlier/bin\n/opt/tool/bin{EOL}")
+        );
     }
 
     #[cfg(unix)]

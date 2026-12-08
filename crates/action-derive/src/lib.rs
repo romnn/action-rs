@@ -153,7 +153,12 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
                 Self::inputs().iter().filter_map(|(name, input)| {
                     let ::core::result::Result::Ok(value) =
                         ::action_core::input::ParseInput::parse_input::<::std::string::String>(env, name);
-                    let default = input.default.map(::std::string::ToString::to_string);
+                    // Trimmed like the value the runner supplies from the same default.
+                    let default = input
+                        .default
+                        .map(::core::primitive::str::trim)
+                        .filter(|default| !default.is_empty())
+                        .map(::std::string::ToString::to_string);
                     match ::core::str::FromStr::from_str(name) {
                         ::core::result::Result::Ok(variant) => {
                             ::core::option::Option::Some((variant, value.or(default)))
