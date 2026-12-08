@@ -28,8 +28,9 @@
 //! # }
 //! ```
 //!
-//!
 //! # Guarantees and limits
+//!
+//! The reasons are recorded in [ADR 3](https://github.com/romnn/action-rs/blob/main/adr/0003-io-mutates-forward-only-on-native-primitives.md).
 //!
 //! A failed [`cp`] or [`mv`] never loses or changes its source.
 //! A destination that was being replaced may be left partly written or removed, as with `cp`,
