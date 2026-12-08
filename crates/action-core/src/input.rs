@@ -16,39 +16,29 @@ pub struct Input<'a> {
     pub required: Option<bool>,
 }
 
-/// Returns the environment variable that holds input `name`.
+/// Returns the environment variable the runner sets for input `name`.
 ///
-/// That is `name` with its ASCII letters uppercased and an `INPUT_` prefix, which a name already
-/// starting with exactly `INPUT_` does not get twice.
-#[cfg(not(target_family = "unix"))]
+/// That is `INPUT_` followed by `name`, with spaces replaced by `_` and letters uppercased.
+/// Input names come from the UTF-8 action manifest, so invalid bytes are replaced.
 pub fn env_var_name(name: impl AsRef<OsStr>) -> OsString {
-    let name = name.as_ref().to_string_lossy();
-    let out: OsString = if name.starts_with("INPUT_") {
-        name.to_string().into()
-    } else {
-        format!("INPUT_{name}").into()
-    };
-    out.to_ascii_uppercase()
-}
-
-/// Returns the environment variable that holds input `name`.
-///
-/// That is `name` with its ASCII letters uppercased and an `INPUT_` prefix, which a name already
-/// starting with exactly `INPUT_` does not get twice.
-#[cfg(target_family = "unix")]
-pub fn env_var_name(name: impl AsRef<OsStr>) -> OsString {
-    use std::os::unix::ffi::OsStrExt;
-    let name = name.as_ref();
-    let prefix: &OsStr = OsStr::new("INPUT_");
-    let mut out = OsString::from(prefix);
-    match name
-        .as_encoded_bytes()
-        .strip_prefix(prefix.as_encoded_bytes())
-    {
-        Some(rest) => out.push(OsStr::from_bytes(rest)),
-        None => out.push(name),
-    }
-    out.to_ascii_uppercase()
+    let name: String = name
+        .as_ref()
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c == ' ' {
+                return '_';
+            }
+            // The runner uppercases with .NET's one-to-one mapping, which keeps a letter such as
+            // `ß` whose full uppercase form has several letters.
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(upper), None) => upper,
+                _ => c,
+            }
+        })
+        .collect();
+    format!("INPUT_{name}").into()
 }
 
 /// A type that input values can be parsed into.
@@ -199,12 +189,12 @@ mod tests {
     #[test]
     fn test_env_name() {
         sim_assert_eq!(super::env_var_name("some-input"), "INPUT_SOME-INPUT");
-        sim_assert_eq!(super::env_var_name("INPUT_some-input"), "INPUT_SOME-INPUT");
-        sim_assert_eq!(super::env_var_name("INPUT_SOME-INPUT"), "INPUT_SOME-INPUT");
-        sim_assert_eq!(
-            super::env_var_name("test-INPUT_SOME-INPUT"),
-            "INPUT_TEST-INPUT_SOME-INPUT"
-        );
+        sim_assert_eq!(super::env_var_name("some input"), "INPUT_SOME_INPUT");
+        sim_assert_eq!(super::env_var_name("café"), "INPUT_CAFÉ");
+        sim_assert_eq!(super::env_var_name("straße"), "INPUT_STRAßE");
+
+        // The runner prefixes every name, including one that already starts with `INPUT_`.
+        sim_assert_eq!(super::env_var_name("INPUT_token"), "INPUT_INPUT_TOKEN");
     }
 
     #[test]
