@@ -32,10 +32,12 @@ action-model = { path = "crates/action-model" }
 thiserror = "2"
 parking_lot = "0"
 indexmap = { version = "2", features = ["serde"] }
-rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] }
 tokio = { version = "1", default-features = false }
 sha2 = "0.11"
 uuid = { version = "1", features = ["v4"] }
+same-file = "1"
+junction = "2"
 
 # serialization
 serde = { version = "1", features = ["derive"] }

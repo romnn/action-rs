@@ -1,0 +1,23 @@
+[advisories]
+ignore = [
+  # tokio 1.28.2: the broadcast channel clones values that are `Send` but not `Sync`. Nothing here
+  # enables tokio's `sync` feature. tokio resolves this old because pin-project-lite 0.2.19 was
+  # published on 2026-12-02 and stays inside the 14-day cooldown until 2026-12-16; move tokio
+  # then and drop this entry (#30).
+  "RUSTSEC-2025-0023",
+  # tokio 1.28.2: `AsyncFd` constructors violate I/O safety. Nothing here enables tokio's `net`
+  # feature. Moves with the entry above (#30).
+  "RUSTSEC-2026-0386",
+  # serde_json 1.0.154: `RawValue` deserialized from a `Map` skips validation. Nothing here uses
+  # `RawValue`. The fix, serde_json 1.0.157, was published on 2026-12-07 and stays inside the
+  # 14-day cooldown until 2026-12-21; bump it then and drop this entry (#31).
+  "RUSTSEC-2026-0649",
+  # serde_json 1.0.154: a crafted `RawValue` key overflows the stack while parsing a `Value`.
+  # The vulnerable path is only compiled with serde_json's `raw_value` feature, which nothing here
+  # enables. Same fix (#31).
+  "RUSTSEC-2026-0650",
+  # serde_json 1.0.154: deserializing a map with `bool` keys is undefined behavior for some keys.
+  # Nothing here deserializes such a map. Fixed in serde_json 1.0.156, published on 2026-12-06;
+  # the combined bump to 1.0.157 on 2026-12-21 covers it (#31).
+  "RUSTSEC-2026-0659",
+]
