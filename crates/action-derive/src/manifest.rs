@@ -37,8 +37,8 @@ pub struct Branding {
 
 #[derive(PartialEq, Eq, Debug, serde::Deserialize)]
 pub struct Manifest {
-    pub name: Option<String>,
-    pub description: Option<String>,
+    pub name: String,
+    pub description: String,
     pub author: Option<String>,
     pub branding: Option<Branding>,
 
