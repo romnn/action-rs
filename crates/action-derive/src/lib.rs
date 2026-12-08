@@ -56,7 +56,8 @@ fn manifest_path(attr: &syn::Attribute) -> syn::Result<syn::LitStr> {
 ///
 /// - a documented `MyActionInput` enum with one variant per input of the manifest;
 /// - an `action_core::Parse` implementation that reads every input from the environment;
-/// - `inputs()`, `name()`, `description()` and `author()` associated functions;
+/// - `inputs()`, `name()`, `description()` and `author()` associated functions, where `author()`
+///   returns `None` for a manifest without one;
 /// - one associated function per input that parses its value as any `action_core::input::Parse`
 ///   type.
 ///
@@ -132,7 +133,6 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
     };
 
     let parse_impl = quote! {
-        #[allow(clippy::all)]
         impl #impl_generics ::action_core::Parse for #struct_name #ty_generics #where_clause {
             type Input = #input_enum_ident;
 
@@ -152,7 +152,6 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
 
     let input_impl_methods = input_impl_methods(&manifest);
     let input_impl = quote! {
-        #[allow(clippy::all)]
         impl #impl_generics #struct_name #ty_generics #where_clause {
             #input_impl_methods
         }
@@ -172,6 +171,7 @@ fn input_impl_methods(manifest: &Manifest) -> TokenStream {
         author,
         ..
     } = manifest;
+    let author = quote_option(author.as_ref());
 
     let derived_methods: TokenStream = manifest
         .inputs
@@ -232,8 +232,8 @@ fn input_impl_methods(manifest: &Manifest) -> TokenStream {
             #name
         }
 
-        /// Author of this action.
-        pub fn author() -> &'static str {
+        /// Author of this action, when its manifest names one.
+        pub fn author() -> Option<&'static str> {
             #author
         }
 
