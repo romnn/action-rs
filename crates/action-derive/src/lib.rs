@@ -1,4 +1,6 @@
-#![allow(clippy::missing_panics_doc)]
+//! Derive macro for `action_core::Parse`, generated from an action's `action.yml` manifest.
+//!
+//! Use it through `action-core` with its `derive` feature, which re-exports [`Action`].
 
 mod ident;
 mod manifest;
@@ -25,53 +27,77 @@ fn quote_option<T: quote::ToTokens>(value: Option<&T>) -> TokenStream {
     }
 }
 
-fn get_attribute(attr: &syn::Attribute) -> String {
+fn manifest_path(attr: &syn::Attribute) -> syn::Result<syn::LitStr> {
     match &attr.meta {
-        syn::Meta::NameValue(syn::MetaNameValue { path, value, .. }) => {
-            debug_assert!(path.is_ident("action"));
-            match value {
+        syn::Meta::NameValue(syn::MetaNameValue {
+            value:
                 syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(s),
+                    lit: syn::Lit::Str(path),
                     ..
-                }) => s.value(),
-                _ => panic!("action attribute must be a literal string"),
-            }
-        }
-        _ => panic!(r#"action attribute must be of the form `action = "..."`"#),
+                }),
+            ..
+        }) => Ok(path.clone()),
+        syn::Meta::NameValue(syn::MetaNameValue { value, .. }) => Err(syn::Error::new_spanned(
+            value,
+            "action attribute must be a literal string",
+        )),
+        meta => Err(syn::Error::new_spanned(
+            meta,
+            r#"action attribute must be of the form `action = "..."`"#,
+        )),
     }
 }
 
-fn parse_derive(ast: &syn::DeriveInput) -> (&syn::Ident, &syn::Generics, PathBuf) {
-    let name = &ast.ident;
-    let generics = &ast.generics;
-
-    let manifests: Vec<_> = ast
-        .attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("action"))
-        .map(get_attribute)
-        .map(resolve_path)
-        .collect();
-
-    let manifest = manifests.into_iter().next().expect("a path to an action manifest (action.yml) file needs to be provided with the #[action = \"PATH\"] attribute");
-    (name, generics, manifest)
-}
-
+/// Derives `action_core::Parse` and typed input accessors from an action manifest.
+///
+/// The struct names its manifest with `#[action = "PATH"]`, resolved relative to the crate root
+/// and then to its `src/` directory.
+/// For a struct `MyAction`, the derive generates:
+///
+/// - a `MyActionInput` enum with one variant per input of the manifest;
+/// - an `action_core::Parse` implementation that reads every input from the environment;
+/// - `inputs()`, `name()`, `description()` and `author()` associated functions;
+/// - one associated function per input that parses its value as any `action_core::input::Parse`
+///   type.
+///
+/// A missing or malformed attribute, or a manifest that cannot be read or parsed, is a compile
+/// error.
 #[proc_macro_derive(Action, attributes(action))]
 pub fn action_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    let ast: syn::DeriveInput = syn::parse2(input.into()).unwrap();
-    let (struct_name, generics, manifest_path) = parse_derive(&ast);
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let ast = syn::parse_macro_input!(input as syn::DeriveInput);
+    expand(&ast)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
 
-    let manifest = Manifest::from_action_yml(manifest_path);
-    // dbg!(&manifest);
+fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
+    let struct_name = &ast.ident;
+    let (impl_generics, ty_generics, where_clause) = ast.generics.split_for_impl();
+
+    let attr = ast
+        .attrs
+        .iter()
+        .find(|attr| attr.path().is_ident("action"))
+        .ok_or_else(|| {
+            syn::Error::new_spanned(
+                struct_name,
+                r#"a path to an action manifest (action.yml) file needs to be provided with the #[action = "PATH"] attribute"#,
+            )
+        })?;
+    let path = manifest_path(attr)?;
+    let manifest = Manifest::from_action_yml(resolve_path(path.value()))
+        .map_err(|err| syn::Error::new_spanned(&path, err))?;
 
     let input_enum_variants: Vec<_> = manifest
         .inputs
         .keys()
         .map(|name| {
             let variant = ident::str_to_enum_variant(name);
-            quote! { #variant }
+            let doc = format!("The `{name}` input.");
+            quote! {
+                #[doc = #doc]
+                #variant
+            }
         })
         .collect();
 
@@ -85,7 +111,9 @@ pub fn action_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream 
         .collect();
 
     let input_enum_ident = quote::format_ident!("{}Input", struct_name);
+    let input_enum_doc = format!("Inputs of `{struct_name}`, as declared in its action manifest.");
     let input_enum = quote! {
+        #[doc = #input_enum_doc]
         #[derive(Debug, Hash, PartialEq, Eq, Clone, Copy)]
         pub enum #input_enum_ident {
             #(#input_enum_variants,)*
@@ -101,7 +129,6 @@ pub fn action_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream 
             }
         }
     };
-    // eprintln!("{}", pretty_print(&quote! { #input_enum }));
 
     let parse_impl = quote! {
         #[allow(clippy::all)]
@@ -110,10 +137,13 @@ pub fn action_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream 
 
             fn parse_from<E: ::action_core::env::Read>(env: &E) -> std::collections::HashMap<Self::Input, Option<String>> {
                 Self::inputs().iter().filter_map(|(name, input)| {
-                    let value = ::action_core::input::ParseInput::parse_input::<String>(env, name);
+                    let value = match ::action_core::input::ParseInput::parse_input::<String>(env, name) {
+                        Ok(value) => value,
+                        Err(infallible) => match infallible {},
+                    };
                     let default = input.default.map(|s| s.to_string());
                     match std::str::FromStr::from_str(&name) {
-                        Ok(variant) => Some((variant, value.unwrap().or(default))),
+                        Ok(variant) => Some((variant, value.or(default))),
                         Err(_) => None,
                     }
                 }).collect()
@@ -129,13 +159,11 @@ pub fn action_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream 
         }
     };
 
-    let tokens = quote! {
+    Ok(quote! {
         #input_enum
         #input_impl
         #parse_impl
-    };
-    // eprintln!("{}", pretty_print(&tokens));
-    tokens.into()
+    })
 }
 
 fn input_impl_methods(manifest: &Manifest) -> TokenStream {
@@ -179,7 +207,6 @@ fn input_impl_methods(manifest: &Manifest) -> TokenStream {
             }
         })
         .collect();
-    // eprintln!("{}", pretty_print(&quote! { vec![#(#inputs,)*]; }));
 
     quote! {
         /// Inputs of this action.
@@ -209,12 +236,4 @@ fn input_impl_methods(manifest: &Manifest) -> TokenStream {
 
         #derived_methods
     }
-}
-
-#[allow(dead_code)]
-fn pretty_print(tokens: &TokenStream) -> String {
-    let _file = syn::parse_file(&tokens.to_string()).unwrap();
-    // TODO: this will not work until prettyplease updates to syn 2+
-    // prettyplease::unparse(&file);
-    tokens.to_string()
 }

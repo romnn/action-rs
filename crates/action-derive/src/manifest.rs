@@ -1,5 +1,19 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+#[derive(thiserror::Error, Debug)]
+pub enum Error {
+    #[error("failed to read action manifest {}: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("failed to parse action manifest {}: {source}", path.display())]
+    Parse {
+        path: PathBuf,
+        source: serde_yaml::Error,
+    },
+}
 
 #[derive(PartialEq, Eq, Hash, Debug, serde::Deserialize)]
 pub struct Input {
@@ -35,12 +49,15 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    pub fn from_action_yml(path: impl AsRef<Path>) -> Self {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .open(path.as_ref())
-            .unwrap();
-        let reader = std::io::BufReader::new(file);
-        serde_yaml::from_reader(reader).unwrap()
+    pub fn from_action_yml(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let path = path.as_ref();
+        let file = std::fs::File::open(path).map_err(|source| Error::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        serde_yaml::from_reader(std::io::BufReader::new(file)).map_err(|source| Error::Parse {
+            path: path.to_path_buf(),
+            source,
+        })
     }
 }

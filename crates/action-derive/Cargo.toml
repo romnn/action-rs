@@ -37,6 +37,7 @@ rustc-args = ["--cfg", "docsrs"]
 proc-macro2 = "1"
 syn = { version = "2", features = ["full"] }
 quote = "1"
+thiserror.workspace = true
 
 serde.workspace = true
 serde_yaml.workspace = true
