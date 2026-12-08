@@ -6,7 +6,7 @@
   legacy `set-output` command.
 - **Breaking: inputs are trimmed of surrounding whitespace**, as `getInput` of `@actions/core`
   does by default, so an input of only whitespace reads as unset.
-  The defaults the `Action` derive falls back to are trimmed the same way.
+  The defaults the `Action` derive falls back to are trimmed the same way, by `input::trim`.
 - **Breaking: `input::get_multiline` trims each line and leaves out blank lines**, where
   `getMultilineInput` of `@actions/core` keeps a line of only whitespace as an empty one.
 - **`ParseInput::parse_required_input` parses an input that must be set**, returning

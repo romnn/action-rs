@@ -147,11 +147,13 @@ where
     }
 }
 
-/// Trims the whitespace JavaScript's `String.prototype.trim` removes, as `@actions/core` does.
+/// Trims the whitespace JavaScript's `String.prototype.trim` removes, as `@actions/core` does for
+/// inputs.
 ///
 /// That is Unicode white space and the byte order mark, but not U+0085, which Rust's
 /// [`str::trim`] also removes.
-fn trim(text: &str) -> &str {
+#[must_use]
+pub fn trim(text: &str) -> &str {
     text.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
 }
 

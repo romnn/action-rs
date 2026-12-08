@@ -156,7 +156,7 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
                     // Trimmed like the value the runner supplies from the same default.
                     let default = input
                         .default
-                        .map(::core::primitive::str::trim)
+                        .map(::action_core::input::trim)
                         .filter(|default| !default.is_empty())
                         .map(::std::string::ToString::to_string);
                     match ::core::str::FromStr::from_str(name) {

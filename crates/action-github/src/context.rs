@@ -281,15 +281,11 @@ fn number(env: &impl env::Read, name: &'static str) -> Result<Option<u64>, Conte
 /// Reads the payload file, or returns an empty payload when it does not exist.
 ///
 /// Some self-hosted runners set `GITHUB_EVENT_PATH` without providing the file, and the rest of
-/// the context is still useful there, so a missing file is reported on stdout as `@actions/github`
-/// does, rather than failing.
+/// the context is still useful there, so a missing file is not an error.
 fn read_payload(path: PathBuf) -> Result<Value, ContextError> {
     let contents = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            action_core::info!("GITHUB_EVENT_PATH {} does not exist", path.display());
-            return Ok(empty_payload());
-        }
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(empty_payload()),
         Err(source) => return Err(ContextError::ReadPayload { path, source }),
     };
     serde_json::from_str(&contents).map_err(|source| ContextError::ParsePayload { path, source })

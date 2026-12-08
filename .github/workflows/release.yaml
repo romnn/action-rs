@@ -21,10 +21,6 @@ jobs:
           cache-on-failure: true
       - name: Publish crates
         uses: romnn/publish-crates@main
-        env:
-          # A crate that depends on another crate of this workspace resolves it from crates.io
-          # moments after publishing it, well inside the two-week `min-publish-age`.
-          CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
         with:
           # break circular dependency by using an older, working version
           version: v0.0.22
