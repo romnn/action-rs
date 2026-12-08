@@ -28,6 +28,19 @@
 //! # }
 //! ```
 //!
+//!
+//! # Guarantees and limits
+//!
+//! A failed [`cp`] or [`mv`] never loses or changes its source.
+//! A destination that was being replaced may be left partly written or removed, as with `cp`,
+//! `mv -f` and `@actions/io`.
+//!
+//! The operations are not atomic against other writers.
+//! Keeping or refusing an existing destination, and refusing to copy a file onto itself, are
+//! checks made before the change, so callers sharing a destination must take turns.
+//! Sockets, FIFOs and devices are copied with the platform's native copy, which may fail or
+//! block, as in `@actions/io`.
+//!
 //! [`@actions/io`]: https://github.com/actions/toolkit/tree/main/packages/io
 
 mod copy;
@@ -58,10 +71,10 @@ pub use mv::{ExistingDestination, mv};
 pub use remove::rm_rf;
 pub use which::{find_in_path, which};
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Reads the metadata of `path`, following symbolic links, or `None` when nothing is there.
 async fn metadata(path: &Path) -> Result<Option<Metadata>, Error> {
@@ -86,12 +99,12 @@ fn found(path: &Path, metadata: io::Result<Metadata>) -> Result<Option<Metadata>
     }
 }
 
-/// Whether `a` and `b` name the same existing file, through links and hard links alike.
-async fn is_same_file(a: &Path, b: &Path) -> bool {
-    let (a, b) = (a.to_path_buf(), b.to_path_buf());
-    tokio::task::spawn_blocking(move || same_file::is_same_file(a, b))
-        .await
-        .is_ok_and(|same| same.unwrap_or(false))
+/// Returns the directory `path` is in, or `.` when `path` names no directory, as `x` does.
+fn parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 /// Returns the final name of `path`, or `None` when its last raw component is `.`, `..` or a
@@ -114,15 +127,6 @@ fn file_name(path: &Path) -> Option<&OsStr> {
 
 fn is_separator(byte: u8) -> bool {
     std::path::is_separator(char::from(byte))
-}
-
-/// Returns an unused hidden name next to `path`, for an entry that is renamed onto `path` or
-/// that holds what was at `path` until a replacement succeeds.
-fn temporary_sibling(path: &Path) -> PathBuf {
-    let mut name = OsString::from(".");
-    name.push(path.file_name().unwrap_or_default());
-    name.push(format!(".{}", uuid::Uuid::new_v4()));
-    path.with_file_name(name)
 }
 
 #[cfg(test)]

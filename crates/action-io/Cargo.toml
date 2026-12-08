@@ -33,8 +33,6 @@ rustc-args = ["--cfg", "docsrs"]
 [dependencies]
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "rt"] }
-uuid.workspace = true
-same-file.workspace = true
 
 action-core.workspace = true
 
@@ -43,9 +41,11 @@ rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 junction.workspace = true
+same-file.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+uuid.workspace = true
 
 [lints]
 workspace = true

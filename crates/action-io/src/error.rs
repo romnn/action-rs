@@ -50,14 +50,15 @@ pub enum Error {
         to: PathBuf,
     },
 
-    /// A directory would be copied to a symbolic link, which the copy does not follow.
+    /// A directory would be copied to a symbolic link found inside the destination, which the copy
+    /// never follows.
     #[error("failed to copy a directory to {}: it is a symbolic link", .path.display())]
     DestinationIsLink {
         /// The link.
         path: PathBuf,
     },
 
-    /// Copying a file or recreating a symbolic link failed.
+    /// Copying a file or recreating a symbolic link failed, or a link would replace a directory.
     #[error("failed to copy {} to {}", .from.display(), .to.display())]
     Copy {
         /// The source of the copy.

@@ -1,7 +1,4 @@
-use crate::{
-    Error, entry_metadata, file_name, is_same_file, metadata, mkdir_p, platform, rm_rf,
-    temporary_sibling,
-};
+use crate::{Error, entry_metadata, file_name, metadata, mkdir_p, parent, platform, rm_rf};
 use std::fs::{FileType, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -52,34 +49,46 @@ pub enum IntoDirectory {
 
 /// Copies the file or directory `source` to `dest`.
 ///
+/// `dest` is followed when it is a link, so `link`, `link/` and `link/.` all name the directory
+/// behind the link.
 /// When `dest` is an existing directory, the copy goes into it as [`CopyOptions::into_directory`]
 /// says.
 /// A `source` whose last component is `.`, such as `src/.`, has no name of its own, so its
 /// contents go straight into such a directory.
 /// Otherwise `dest` is the path of the copy.
+/// When `dest` is an existing entry other than a directory, a dangling link included, and the
+/// copy keeps existing files, nothing is copied and `source` is not even looked at.
 ///
 /// A directory is copied only with [`CopyOptions::recursive`], and never into itself.
 /// The copy creates missing directories with the permissions of their source, and merges into
-/// existing directories without changing their permissions.
-/// It never copies a directory to a symbolic link.
+/// existing directories, keeping their permissions.
+/// Entries found inside the destination are never followed: a link where a directory goes is an
+/// error.
 ///
-/// A file or link that already exists at the destination is replaced or kept as
-/// [`CopyOptions::existing`] says, and a dangling link counts as existing.
-/// A file is copied with the platform's native copy, which keeps its permissions.
+/// Each file and link is kept or replaced as [`CopyOptions::existing`] says, and a dangling link
+/// counts as existing.
+/// A file is copied with the platform's native copy, in place over an existing file and through
+/// a link to one, as in `@actions/io`, keeping its permissions.
 /// Whether it keeps its modification time depends on the platform: Linux gives the copy the time
 /// it is made, while macOS and Windows usually keep the source's.
-/// A symbolic link is copied as a new link to the same target.
-/// On Windows, a link to a directory is copied as a junction, as in `@actions/io`, which needs no
-/// privileges.
-/// A link only replaces an existing file or link once the new link exists.
+/// A symbolic link is copied as a new link with the same target.
+/// It replaces an existing file or link, but never a directory.
+/// On Windows, a junction stays a junction and a symbolic link stays a symbolic link, which needs
+/// the privilege to create symbolic links.
+///
+/// A failed copy never changes `source`, but may leave the destination partly written: a
+/// replaced file truncated, a replaced link removed, or a tree partly copied.
 ///
 /// # Errors
 ///
-/// - [`Error::SourceNotFound`] when `source` does not exist.
+/// - [`Error::SourceNotFound`] when `source` does not exist, or is a dangling link.
 /// - [`Error::SourceIsDirectory`] when `source` is a directory and the copy is not recursive.
 /// - [`Error::IntoItself`] when the destination of a directory is that directory or inside it.
-/// - [`Error::SameFile`] when a file would be copied onto itself.
-/// - [`Error::DestinationIsLink`] when a directory would be copied to a symbolic link.
+/// - [`Error::SameFile`] when a file or link would replace the file it is, or points to.
+/// - [`Error::DestinationIsLink`] when a directory would be copied to a link inside the
+///   destination.
+/// - [`Error::CreateDir`] when a directory would replace a file.
+/// - [`Error::Copy`] when a file or link cannot be copied, or a link would replace a directory.
 /// - Another variant naming the operation and paths when the file system fails.
 pub async fn cp(
     source: impl AsRef<Path>,
@@ -92,10 +101,15 @@ pub async fn cp(
         existing,
         into_directory,
     } = options;
+
+    let dest_is_dir = metadata(dest).await?.is_some_and(|dest| dest.is_dir());
+    if existing == ExistingFile::Skip && !dest_is_dir && entry_metadata(dest).await?.is_some() {
+        return Ok(());
+    }
+
     let not_found = || Error::SourceNotFound {
         path: source.to_path_buf(),
     };
-
     let source_entry = entry_metadata(source).await?.ok_or_else(not_found)?;
     // A link to a directory is copied like the directory, as `@actions/io` follows it.
     let source_is_dir = if source_entry.is_symlink() {
@@ -104,14 +118,14 @@ pub async fn cp(
         source_entry.is_dir()
     };
 
-    let dest_is_dir = metadata(dest).await?.is_some_and(|dest| dest.is_dir());
-    let dest = match file_name(source) {
-        Some(name) if dest_is_dir && into_directory == IntoDirectory::Nested => dest.join(name),
-        _ => dest.to_path_buf(),
+    let into = file_name(source).filter(|_| dest_is_dir && into_directory == IntoDirectory::Nested);
+    let to = match into {
+        Some(name) => dest.join(name),
+        None => dest.to_path_buf(),
     };
 
     if !source_is_dir {
-        return copy_entry(source, &dest, source_entry.file_type(), existing).await;
+        return copy_entry(source, &to, source_entry.file_type(), existing).await;
     }
     if !recursive {
         return Err(Error::SourceIsDirectory {
@@ -119,48 +133,61 @@ pub async fn cp(
         });
     }
     // Check before creating anything, as a copy inside its own source would never end.
-    if resolve(&dest).await?.starts_with(resolve(source).await?) {
+    let canonical_source =
+        tokio::fs::canonicalize(source)
+            .await
+            .map_err(|err| Error::Metadata {
+                path: source.to_path_buf(),
+                source: err,
+            })?;
+    let resolved = resolve(&to).await.map_err(|source| Error::Metadata {
+        path: to.clone(),
+        source,
+    })?;
+    if resolved.starts_with(canonical_source) {
         return Err(Error::IntoItself {
             from: source.to_path_buf(),
-            to: dest,
+            to,
         });
     }
-    copy_dir(source, &dest, existing).await
+
+    if dest_is_dir && into.is_none() {
+        // Merge into the directory the caller named, following it if it is a link.
+        return copy_entries(source, &to, existing).await;
+    }
+    mkdir_p(parent(&to)).await?;
+    copy_dir(source, &to, existing).await
 }
 
 /// Copies the directory tree `source` to `dest`, creating `dest` or merging into it.
 async fn copy_dir(source: &Path, dest: &Path, existing: ExistingFile) -> Result<(), Error> {
-    let dest_entry = entry_metadata(dest).await?;
-    if dest_entry.as_ref().is_some_and(Metadata::is_symlink) {
-        return Err(Error::DestinationIsLink {
-            path: dest.to_path_buf(),
-        });
-    }
-    let created = dest_entry.is_none();
-    if !dest_entry.is_some_and(|dest| dest.is_dir()) {
-        // This fails when a file is in the way.
-        mkdir_p(dest).await?;
-    }
-
-    let read_dir_error = |err| Error::ReadDir {
-        path: source.to_path_buf(),
-        source: err,
-    };
-    let mut entries = tokio::fs::read_dir(source).await.map_err(read_dir_error)?;
-    while let Some(entry) = entries.next_entry().await.map_err(read_dir_error)? {
-        let from = entry.path();
-        let to = dest.join(entry.file_name());
-        let file_type = entry.file_type().await.map_err(|source| Error::Metadata {
-            path: from.clone(),
-            source,
-        })?;
-        if file_type.is_dir() {
-            Box::pin(copy_dir(&from, &to, existing)).await?;
-        } else {
-            copy_entry(&from, &to, file_type, existing).await?;
+    let created = match tokio::fs::create_dir(dest).await {
+        Ok(()) => true,
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            match entry_metadata(dest).await? {
+                Some(entry) if entry.is_dir() => false,
+                Some(entry) if entry.is_symlink() => {
+                    return Err(Error::DestinationIsLink {
+                        path: dest.to_path_buf(),
+                    });
+                }
+                _ => {
+                    return Err(Error::CreateDir {
+                        path: dest.to_path_buf(),
+                        source: err,
+                    });
+                }
+            }
         }
-    }
+        Err(err) => {
+            return Err(Error::CreateDir {
+                path: dest.to_path_buf(),
+                source: err,
+            });
+        }
+    };
 
+    copy_entries(source, dest, existing).await?;
     if !created {
         return Ok(());
     }
@@ -180,6 +207,29 @@ async fn copy_dir(source: &Path, dest: &Path, existing: ExistingFile) -> Result<
         })
 }
 
+/// Copies every entry of the directory `source` into the existing directory `dest`.
+async fn copy_entries(source: &Path, dest: &Path, existing: ExistingFile) -> Result<(), Error> {
+    let read_dir_error = |err| Error::ReadDir {
+        path: source.to_path_buf(),
+        source: err,
+    };
+    let mut entries = tokio::fs::read_dir(source).await.map_err(read_dir_error)?;
+    while let Some(entry) = entries.next_entry().await.map_err(read_dir_error)? {
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        let file_type = entry.file_type().await.map_err(|source| Error::Metadata {
+            path: from.clone(),
+            source,
+        })?;
+        if file_type.is_dir() {
+            Box::pin(copy_dir(&from, &to, existing)).await?;
+        } else {
+            copy_entry(&from, &to, file_type, existing).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Copies the file or symbolic link `from`, of type `file_type`, to `to`.
 async fn copy_entry(
     from: &Path,
@@ -187,8 +237,20 @@ async fn copy_entry(
     file_type: FileType,
     existing: ExistingFile,
 ) -> Result<(), Error> {
-    if existing == ExistingFile::Skip && entry_metadata(to).await?.is_some() {
+    let to_entry = entry_metadata(to).await?;
+    if existing == ExistingFile::Skip && to_entry.is_some() {
         return Ok(());
+    }
+    // A file must not replace itself, as the native copy empties the destination first, and a
+    // link must not replace its own referent.
+    // A link replacing a link loses nothing, so links pointing to the same file are no conflict.
+    let replaces_link =
+        file_type.is_symlink() && to_entry.as_ref().is_some_and(Metadata::is_symlink);
+    if !replaces_link && platform::is_same_file(from, to).await {
+        return Err(Error::SameFile {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+        });
     }
     let copy_error = |source| Error::Copy {
         from: from.to_path_buf(),
@@ -196,63 +258,45 @@ async fn copy_entry(
         source,
     };
 
-    if file_type.is_symlink() {
-        let target = tokio::fs::read_link(from).await.map_err(copy_error)?;
-        // Create the link under a temporary name first, so whatever is at `to` stays when the
-        // link cannot be created, and is replaced in one step when it can.
-        let link = temporary_sibling(to);
-        platform::symlink(&target, &link, file_type)
-            .await
-            .map_err(copy_error)?;
-        if let Err(err) = tokio::fs::rename(&link, to).await {
-            rm_rf(&link).await?;
-            return Err(copy_error(err));
-        }
+    if !file_type.is_symlink() {
+        tokio::fs::copy(from, to).await.map_err(copy_error)?;
         return Ok(());
     }
-
-    // The native copy empties the destination before reading the source.
-    if is_same_file(from, to).await {
-        return Err(Error::SameFile {
-            from: from.to_path_buf(),
-            to: to.to_path_buf(),
-        });
+    match to_entry {
+        Some(entry) if entry.is_dir() => {
+            return Err(copy_error(io::ErrorKind::IsADirectory.into()));
+        }
+        Some(_) => rm_rf(to).await?,
+        None => {}
     }
-    tokio::fs::copy(from, to).await.map_err(copy_error)?;
-    Ok(())
+    platform::copy_link(from, to, file_type)
+        .await
+        .map_err(copy_error)
 }
 
-/// Returns the canonical form of `path`, which need not exist.
-///
-/// The longest existing ancestor is canonicalized, and the rest is appended as written, with `..`
-/// removing the name before it.
-async fn resolve(path: &Path) -> Result<PathBuf, Error> {
-    let metadata_error = |source| Error::Metadata {
-        path: path.to_path_buf(),
-        source,
-    };
-    let absolute = std::path::absolute(path).map_err(metadata_error)?;
-    for existing in absolute.ancestors() {
-        let mut resolved = match tokio::fs::canonicalize(existing).await {
-            Ok(canonical) => canonical,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(metadata_error(err)),
-        };
-        let Ok(rest) = absolute.strip_prefix(existing) else {
-            continue;
-        };
-        for component in rest.components() {
-            match component {
-                Component::ParentDir => {
-                    resolved.pop();
-                }
-                Component::CurDir => {}
-                component => resolved.push(component),
+/// Returns where `path` is, or will be once its missing directories are created, with every
+/// link resolved.
+async fn resolve(path: &Path) -> io::Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            // `resolved` holds no links, so its parent is the directory before it.
+            Component::ParentDir => {
+                resolved.pop();
             }
+            Component::Normal(name) => {
+                resolved.push(name);
+                match tokio::fs::canonicalize(&resolved).await {
+                    Ok(canonical) => resolved = canonical,
+                    // A missing name is created as a plain directory.
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            other => resolved.push(other),
         }
-        return Ok(resolved);
     }
-    Ok(absolute)
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -498,5 +542,43 @@ mod tests {
             .expect("copy contents");
         assert_eq!(read(&dest.join("file.txt")), "contents");
         assert!(!dest.join("source").exists());
+    }
+
+    #[tokio::test]
+    async fn keeps_an_existing_file_without_looking_at_the_source() {
+        let temp = TempDir::new();
+        let file = temp.path().join("file.txt");
+        let dir = temp.path().join("dir");
+        write(&file, "kept");
+        write(&dir.join("inner.txt"), "inner");
+        let skip = CopyOptions {
+            existing: ExistingFile::Skip,
+            ..RECURSIVE
+        };
+
+        // A directory source and a missing source both leave the file as it is.
+        cp(&dir, &file, skip)
+            .await
+            .expect("copy directory onto file");
+        cp(temp.path().join("missing"), &file, skip)
+            .await
+            .expect("copy missing source onto file");
+        assert_eq!(read(&file), "kept");
+    }
+
+    #[tokio::test]
+    async fn fails_to_replace_a_file_with_a_directory() {
+        let temp = TempDir::new();
+        let file = temp.path().join("file.txt");
+        let dir = temp.path().join("dir");
+        write(&file, "kept");
+        write(&dir.join("inner.txt"), "inner");
+
+        let result = cp(&dir, &file, RECURSIVE).await;
+        assert!(
+            matches!(result, Err(Error::CreateDir { .. })),
+            "unexpected result {result:?}"
+        );
+        assert_eq!(read(&file), "kept");
     }
 }

@@ -1,4 +1,4 @@
-//! The parts that differ on Unix: removal, links and how a tool is found.
+//! The parts that differ on Unix: removal, links, file identity and how a tool is found.
 
 use action_core::env;
 use std::ffi::OsStr;
@@ -16,9 +16,22 @@ pub(crate) async fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Creates the symbolic link `link` to `target`, like the link of type `_file_type` it copies.
-pub(crate) async fn symlink(target: &Path, link: &Path, _file_type: FileType) -> io::Result<()> {
-    tokio::fs::symlink(target, link).await
+/// Creates the symbolic link `to` with the target text of the link `from`, relative or dangling
+/// as it is.
+pub(crate) async fn copy_link(from: &Path, to: &Path, _file_type: FileType) -> io::Result<()> {
+    let target = tokio::fs::read_link(from).await?;
+    tokio::fs::symlink(target, to).await
+}
+
+/// Whether `a` and `b` are the same existing file, through links and hard links alike.
+///
+/// It compares device and inode from `stat`, which never opens the file, so a FIFO cannot block
+/// it.
+pub(crate) async fn is_same_file(a: &Path, b: &Path) -> bool {
+    match (tokio::fs::metadata(a).await, tokio::fs::metadata(b).await) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
 }
 
 /// Whether `tool` starts at the root of the file system.
@@ -71,7 +84,7 @@ mod tests {
         rm_rf,
     };
     use action_core::env::EnvMap;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
 
     const RECURSIVE: CopyOptions = CopyOptions {
@@ -180,19 +193,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removes_a_link_spelled_with_a_trailing_slash() {
+    async fn removes_a_link_spelled_as_its_directory() {
         let temp = TempDir::new();
         let dir = temp.path().join("dir");
         write(&dir.join("file.txt"), "contents");
-        let link = temp.path().join("link");
-        symlink(&dir, &link).expect("create directory link");
 
-        // `link/` names the directory the link points to, which must survive.
-        let mut spelled = link.clone().into_os_string();
-        spelled.push("/");
-        rm_rf(&spelled).await.expect("remove link");
+        // `link/` and `link/.` name the directory behind the link, which must survive.
+        for suffix in ["/", "/."] {
+            let link = temp.path().join("link");
+            symlink(&dir, &link).expect("create directory link");
+            let mut spelled = link.clone().into_os_string();
+            spelled.push(suffix);
+            rm_rf(&spelled).await.expect("remove link");
+            assert!(
+                link.symlink_metadata().is_err(),
+                "{suffix} removes the link"
+            );
+            assert_eq!(read(&dir.join("file.txt")), "contents");
+        }
+    }
+
+    #[tokio::test]
+    async fn keeps_a_file_spelled_as_a_directory() {
+        let temp = TempDir::new();
+        let file = temp.path().join("file.txt");
+        write(&file, "contents");
+
+        // `file/` does not resolve, so nothing is removed.
+        for suffix in ["/", "/."] {
+            let mut spelled = file.clone().into_os_string();
+            spelled.push(suffix);
+            let result = rm_rf(&spelled).await;
+            assert!(
+                matches!(result, Err(Error::Remove { .. })),
+                "unexpected result {result:?}"
+            );
+            assert_eq!(read(&file), "contents");
+        }
+    }
+
+    #[tokio::test]
+    async fn removes_a_dangling_link() {
+        let temp = TempDir::new();
+        let link = temp.path().join("link");
+        symlink("missing", &link).expect("create dangling link");
+
+        rm_rf(&link).await.expect("remove dangling link");
         assert!(link.symlink_metadata().is_err());
-        assert_eq!(read(&dir.join("file.txt")), "contents");
     }
 
     #[tokio::test]
@@ -317,7 +364,7 @@ mod tests {
         symlink("file.txt", source.join("entry")).expect("create link");
         write(&dest.join("entry").join("kept.txt"), "kept");
 
-        // A link cannot be renamed onto a directory, so the copy fails.
+        // A link never replaces a directory, so the copy fails.
         let options = CopyOptions {
             into_directory: IntoDirectory::Contents,
             ..RECURSIVE
@@ -328,13 +375,8 @@ mod tests {
             "unexpected result {result:?}"
         );
 
-        // The directory stays as it was, and no temporary link is left next to it.
+        // The directory stays as it was.
         assert_eq!(read(&dest.join("entry").join("kept.txt")), "kept");
-        let temporary = std::fs::read_dir(&dest)
-            .expect("read destination")
-            .map(|entry| entry.expect("read entry").file_name())
-            .find(|name| name.to_string_lossy().starts_with('.'));
-        assert_eq!(temporary, None);
     }
 
     #[tokio::test]
@@ -372,5 +414,245 @@ mod tests {
         );
         assert_eq!(read(&file), "contents");
         assert!(link.symlink_metadata().expect("read link").is_symlink());
+    }
+
+    #[tokio::test]
+    async fn refuses_to_copy_a_link_onto_its_referent() {
+        let temp = TempDir::new();
+        let release = temp.path().join("release.txt");
+        let current = temp.path().join("current");
+        write(&release, "release");
+        symlink("release.txt", &current).expect("create link");
+
+        // The link would replace the only copy of the file it points to.
+        let result = cp(&current, &release, CopyOptions::default()).await;
+        assert!(
+            matches!(result, Err(Error::SameFile { .. })),
+            "unexpected result {result:?}"
+        );
+        assert_eq!(read(&release), "release");
+    }
+
+    #[tokio::test]
+    async fn refuses_to_copy_a_file_onto_a_link_to_itself() {
+        let temp = TempDir::new();
+        let file = temp.path().join("file.txt");
+        let link = temp.path().join("link");
+        write(&file, "contents");
+        symlink("file.txt", &link).expect("create link");
+
+        let result = cp(&file, &link, CopyOptions::default()).await;
+        assert!(
+            matches!(result, Err(Error::SameFile { .. })),
+            "unexpected result {result:?}"
+        );
+        assert_eq!(read(&file), "contents");
+    }
+
+    #[tokio::test]
+    async fn overwrites_the_file_behind_a_link() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source.txt");
+        let referent = temp.path().join("referent.txt");
+        let link = temp.path().join("link");
+        write(&source, "new");
+        write(&referent, "old");
+        symlink("referent.txt", &link).expect("create link");
+
+        // As in `@actions/io`, the copy writes through the link and keeps it.
+        cp(&source, &link, CopyOptions::default())
+            .await
+            .expect("copy through link");
+        assert_eq!(read(&referent), "new");
+        assert!(link.symlink_metadata().expect("read link").is_symlink());
+    }
+
+    #[tokio::test]
+    async fn replaces_a_link_with_a_link() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source");
+        let dest = temp.path().join("dest");
+        write(&source.join("file.txt"), "contents");
+        symlink("file.txt", source.join("entry")).expect("create link");
+        write(&dest.join("other.txt"), "other");
+        symlink("other.txt", dest.join("entry")).expect("create link");
+
+        let options = CopyOptions {
+            into_directory: IntoDirectory::Contents,
+            ..RECURSIVE
+        };
+        cp(&source, &dest, options).await.expect("copy tree");
+        assert_eq!(
+            std::fs::read_link(dest.join("entry")).expect("read link"),
+            Path::new("file.txt")
+        );
+        assert_eq!(read(&dest.join("other.txt")), "other");
+    }
+
+    #[tokio::test]
+    async fn copies_a_tree_with_links_twice() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source");
+        let dest = temp.path().join("dest");
+        write(&source.join("dir").join("file.txt"), "contents");
+        symlink("dir", source.join("relative")).expect("create relative link");
+        symlink(source.join("dir"), source.join("absolute")).expect("create absolute link");
+
+        // The second copy replaces each link with a link to the same directory, which is no
+        // conflict, though both resolve to one directory for the absolute link.
+        cp(&source, &dest, RECURSIVE).await.expect("copy tree");
+        let options = CopyOptions {
+            into_directory: IntoDirectory::Contents,
+            ..RECURSIVE
+        };
+        cp(&source, &dest, options).await.expect("copy tree again");
+        assert_eq!(
+            std::fs::read_link(dest.join("absolute")).expect("read link"),
+            source.join("dir")
+        );
+        assert_eq!(read(&dest.join("relative").join("file.txt")), "contents");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_copy_into_itself_through_a_parent_directory() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source");
+        write(&source.join("file.txt"), "contents");
+        symlink(&source, temp.path().join("alias")).expect("create directory link");
+
+        // `alias` is resolved after the `..`, which lands the destination inside the source.
+        let dest = temp
+            .path()
+            .join("missing")
+            .join("..")
+            .join("alias")
+            .join("backup");
+        let result = cp(&source, &dest, RECURSIVE).await;
+        assert!(
+            matches!(result, Err(Error::IntoItself { .. })),
+            "unexpected result {result:?}"
+        );
+        assert!(!source.join("backup").exists());
+        assert!(!temp.path().join("missing").exists());
+    }
+
+    #[tokio::test]
+    async fn copies_contents_into_a_named_link_in_either_spelling() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source");
+        write(&source.join("file.txt"), "contents");
+        let options = CopyOptions {
+            into_directory: IntoDirectory::Contents,
+            ..RECURSIVE
+        };
+
+        // The destination the caller names is followed, with or without a trailing slash.
+        for (name, suffix) in [("plain", ""), ("slash", "/")] {
+            let target = temp.path().join(format!("{name}-target"));
+            std::fs::create_dir(&target).expect("create target");
+            let link = temp.path().join(name);
+            symlink(&target, &link).expect("create directory link");
+            let mut spelled = link.into_os_string();
+            spelled.push(suffix);
+
+            cp(&source, &spelled, options)
+                .await
+                .expect("copy into link");
+            assert_eq!(read(&target.join("file.txt")), "contents");
+        }
+    }
+
+    #[tokio::test]
+    async fn moves_a_file_over_a_link_and_a_dangling_link() {
+        let temp = TempDir::new();
+        let referent = temp.path().join("referent.txt");
+        write(&referent, "referent");
+
+        for target in ["referent.txt", "missing"] {
+            let source = temp.path().join("source.txt");
+            let link = temp.path().join("link");
+            write(&source, "new");
+            symlink(target, &link).expect("create link");
+
+            // The rename replaces the link itself.
+            mv(&source, &link, ExistingDestination::Replace)
+                .await
+                .expect("move over link");
+            assert!(!link.symlink_metadata().expect("read entry").is_symlink());
+            assert_eq!(read(&link), "new");
+            std::fs::remove_file(&link).expect("remove moved file");
+        }
+        assert_eq!(read(&referent), "referent");
+    }
+
+    #[tokio::test]
+    async fn moves_into_a_directory_through_a_link() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source.txt");
+        let dir = temp.path().join("dir");
+        let link = temp.path().join("link");
+        write(&source, "contents");
+        std::fs::create_dir(&dir).expect("create directory");
+        symlink(&dir, &link).expect("create directory link");
+
+        mv(&source, &link, ExistingDestination::Replace)
+            .await
+            .expect("move into linked directory");
+        assert_eq!(read(&dir.join("source.txt")), "contents");
+    }
+
+    #[tokio::test]
+    async fn moves_a_fifo_without_opening_it() {
+        let temp = TempDir::new();
+        let fifo = temp.path().join("fifo");
+        let dest = temp.path().join("dest");
+        write(&dest, "old");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+
+        // Opening the FIFO to compare identities would wait for a writer forever.
+        let moved = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            mv(&fifo, &dest, ExistingDestination::Replace),
+        )
+        .await
+        .expect("move without blocking");
+        moved.expect("move FIFO");
+        assert!(!fifo.exists());
+        assert!(
+            dest.symlink_metadata()
+                .expect("read entry")
+                .file_type()
+                .is_fifo()
+        );
+    }
+
+    /// On a case-insensitive volume, the default on macOS, a destination spelled in another case
+    /// is still inside the source.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn refuses_a_copy_into_itself_spelled_in_another_case() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source");
+        write(&source.join("file.txt"), "contents");
+        if !temp.path().join("SOURCE").exists() {
+            // A case-sensitive volume has no such alias.
+            return;
+        }
+
+        let result = cp(
+            &source,
+            temp.path().join("SOURCE").join("backup"),
+            RECURSIVE,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(Error::IntoItself { .. })),
+            "unexpected result {result:?}"
+        );
+        assert!(!source.join("backup").exists());
     }
 }
