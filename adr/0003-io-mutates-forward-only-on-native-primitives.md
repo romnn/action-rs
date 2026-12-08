@@ -47,7 +47,9 @@ Known gaps, documented on the functions:
 - two callers racing on one path can overwrite each other;
 - copying a directory symlink on Windows needs the symlink privilege;
 - removing read-only files on FAT32 or exFAT is not ported;
-- FIFOs and devices in a tree go to the native copy, which may block.
+- FIFOs and devices in a tree go to the native copy, which may block;
+- the source-link check follows the chain of links and the directories on its paths, but not links met in the middle of a path, so a source reaching the destination through such a link is an aliasing case like those above;
+- the mount-point check compares devices, so a bind mount on the same device is not recognized, and on Windows a rename the source's permissions forbid looks like a directory collision; either can let the fallback remove the destination before the final rename fails.
 
 Closing the race needs platform-specific no-replace renames and a reimplemented copy; revisit only if a user needs it.
 

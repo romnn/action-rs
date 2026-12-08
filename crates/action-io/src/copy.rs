@@ -136,6 +136,15 @@ pub async fn cp(
 
     if !source_is_dir {
         let to_entry = entry_metadata(&to).await?;
+        // The entry named after the source sits inside the destination, so a link there is
+        // never written through.
+        if into.is_some()
+            && existing == ExistingFile::Overwrite
+            && !source_entry.is_symlink()
+            && to_entry.as_ref().is_some_and(Metadata::is_symlink)
+        {
+            return Err(Error::DestinationIsLink { path: to });
+        }
         return copy_entry(source, &to, source_entry.file_type(), to_entry, existing).await;
     }
     if !recursive {

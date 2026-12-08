@@ -24,7 +24,8 @@ pub enum ExistingDestination {
 /// When `dest` is an existing directory, the source moves into it under its own name.
 /// Otherwise `dest` is the new path of the source, and its missing parents are created, unless
 /// that would create a directory inside the source.
-/// An existing destination, a dangling link included, is replaced or kept as `existing` says.
+/// An existing destination, a dangling link included, is replaced or kept as `existing` says,
+/// except that a directory never replaces a link, which the rename refuses.
 ///
 /// The move is a rename, which replaces an existing file or link in one step, and fails when
 /// `dest` is on another file system than `source`.

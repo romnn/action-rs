@@ -179,11 +179,19 @@ async fn link_reaches(from: &Path, to: &Path) -> Result<bool, Error> {
                 return Ok(true);
             }
         }
-        if !entry_metadata(&link)
-            .await?
-            .is_some_and(|link| link.is_symlink())
-        {
-            return Ok(false);
+        // The chain ends at anything but a link, a path through a file included.
+        match tokio::fs::symlink_metadata(&link).await {
+            Ok(metadata) if metadata.is_symlink() => {}
+            Ok(_) => return Ok(false),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(source) => return Err(Error::Metadata { path: link, source }),
         }
     }
     Ok(false)
@@ -204,7 +212,15 @@ async fn is_same_entry(a: &Path, b: &Path) -> Result<bool, Error> {
 fn identity(path: &Path, same: io::Result<bool>) -> Result<bool, Error> {
     match same {
         Ok(same) => Ok(same),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        // A path that does not exist, or runs through a file, names no entry.
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
         Err(source) => Err(Error::Metadata {
             path: path.to_path_buf(),
             source,

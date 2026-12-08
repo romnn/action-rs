@@ -723,6 +723,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refuses_to_write_a_file_through_a_link_named_after_it() {
+        let temp = TempDir::new();
+        let config = temp.path().join("config");
+        let dest = temp.path().join("dest");
+        let shared = temp.path().join("shared.txt");
+        write(&config, "new");
+        write(&shared, "shared");
+        std::fs::create_dir(&dest).expect("create destination");
+        symlink(&shared, dest.join("config")).expect("create link");
+
+        // The caller names `dest`; the entry for `config` inside it is a link, so it is refused.
+        let result = cp(&config, &dest, CopyOptions::default()).await;
+        assert!(
+            matches!(&result, Err(Error::DestinationIsLink { path }) if *path == dest.join("config")),
+            "unexpected result {result:?}"
+        );
+        assert_eq!(read(&shared), "shared");
+    }
+
+    #[tokio::test]
+    async fn copies_a_link_through_a_file_twice() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source");
+        let dest = temp.path().join("dest");
+        write(&source.join("plain"), "plain");
+        // The target runs through a regular file, so the link dangles with `ENOTDIR`.
+        symlink("plain/child", source.join("link")).expect("create link");
+
+        // The second copy replaces the link the first one created.
+        for _ in 0..2 {
+            cp(&source, &dest, RECURSIVE).await.expect("copy the tree");
+        }
+        assert_eq!(
+            std::fs::read_link(dest.join("source/link")).expect("read link"),
+            std::path::Path::new("plain/child")
+        );
+    }
+
+    #[tokio::test]
     async fn refuses_to_copy_a_link_onto_itself() {
         let temp = TempDir::new();
         let release = temp.path().join("release.txt");
