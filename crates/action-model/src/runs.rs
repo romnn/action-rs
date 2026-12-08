@@ -1,0 +1,248 @@
+//! The `runs` section of a manifest, which says how the runner executes the action.
+
+use indexmap::IndexMap;
+
+/// How the runner executes an action, chosen by the `using` key.
+///
+/// See [`runs` for JavaScript actions][javascript], [composite actions][composite] and
+/// [Docker container actions][docker].
+///
+/// [javascript]: https://docs.github.com/en/actions/reference/workflows-and-actions/metadata-syntax#runs-for-javascript-actions
+/// [composite]: https://docs.github.com/en/actions/reference/workflows-and-actions/metadata-syntax#runs-for-composite-actions
+/// [docker]: https://docs.github.com/en/actions/reference/workflows-and-actions/metadata-syntax#runs-for-docker-container-actions
+#[derive(PartialEq, Eq, Clone, Debug, serde::Deserialize)]
+#[serde(try_from = "RawRuns")]
+pub enum Runs {
+    /// A JavaScript action, `using: node24` or another [`Node`] version.
+    JavaScript(JavaScript),
+    /// A composite action, `using: composite`.
+    Composite(Composite),
+    /// A Docker container action, `using: docker`.
+    Docker(Docker),
+}
+
+/// A JavaScript action, run by Node.js.
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub struct JavaScript {
+    /// The Node.js version that runs the action.
+    pub using: Node,
+    /// The file with the action code, relative to the action's directory.
+    pub main: String,
+    /// A file to run at the start of the job, before `main`.
+    pub pre: Option<String>,
+    /// The condition for running `pre`, such as `runner.os == 'linux'`.
+    ///
+    /// The runner runs `pre` when it is unset.
+    pub pre_if: Option<String>,
+    /// A file to run at the end of the job, after `main`.
+    pub post: Option<String>,
+    /// The condition for running `post`, such as `runner.os == 'linux'`.
+    ///
+    /// The runner runs `post` when it is unset.
+    pub post_if: Option<String>,
+}
+
+/// The Node.js major version that runs a [`JavaScript`] action, `using: node24` for Node.js 24.
+///
+/// Any `nodeN` parses, so a manifest for a runtime newer than this crate is still read.
+/// Current runners run actions declaring `node12` or `node16` on a newer Node.js.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy, Debug)]
+pub struct Node {
+    /// The major version, such as `24`.
+    pub major: u32,
+}
+
+/// A composite action, which runs a list of steps.
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub struct Composite {
+    /// The steps to run, in order.
+    ///
+    /// Each step is the mapping it is written as, such as `run`, `shell` and `env`, or `uses`
+    /// and `with`, with its keys in manifest order.
+    /// The model leaves steps untyped, so it accepts every step the workflow syntax allows.
+    pub steps: Vec<serde_yaml::Mapping>,
+}
+
+/// A Docker container action.
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub struct Docker {
+    /// The image to run: a `Dockerfile` relative to the action's directory, or a registry image
+    /// such as `docker://debian:stretch-slim`.
+    pub image: String,
+    /// Arguments passed to the container, appended to its entrypoint.
+    pub args: Vec<String>,
+    /// Environment variables set in the container, in manifest order.
+    pub env: IndexMap<String, String>,
+    /// The entrypoint replacing the image's `ENTRYPOINT`.
+    pub entrypoint: Option<String>,
+    /// An entrypoint to run at the start of the job, before `entrypoint`.
+    pub pre_entrypoint: Option<String>,
+    /// An entrypoint to run at the end of the job, after `entrypoint`.
+    pub post_entrypoint: Option<String>,
+}
+
+/// The keys of every form of `runs`, read in one pass and then checked by `using`.
+///
+/// A tagged enum would buffer the mapping before reading it, so `serde_yaml` would no longer turn a
+/// scalar such as `1` into the string the model wants, nor report the line of an error.
+#[derive(serde::Deserialize)]
+struct RawRuns {
+    using: Using,
+    main: Option<String>,
+    pre: Option<String>,
+    #[serde(rename = "pre-if")]
+    pre_if: Option<String>,
+    post: Option<String>,
+    #[serde(rename = "post-if")]
+    post_if: Option<String>,
+    steps: Option<Vec<serde_yaml::Mapping>>,
+    image: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: IndexMap<String, String>,
+    entrypoint: Option<String>,
+    #[serde(rename = "pre-entrypoint")]
+    pre_entrypoint: Option<String>,
+    #[serde(rename = "post-entrypoint")]
+    post_entrypoint: Option<String>,
+}
+
+/// The value of `using`, compared without regard to case as the runner does.
+enum Using {
+    Node(Node),
+    Composite,
+    Docker,
+}
+
+impl<'de> serde::Deserialize<'de> for Using {
+    // Parsed while deserializing, so an error carries the position of the value.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let using = String::deserialize(deserializer)?;
+        match using.to_ascii_lowercase().as_str() {
+            "composite" => Ok(Self::Composite),
+            "docker" => Ok(Self::Docker),
+            other => other
+                .strip_prefix("node")
+                .and_then(|major| major.parse().ok())
+                .map(|major| Self::Node(Node { major }))
+                .ok_or_else(|| {
+                    serde::de::Error::custom(format!(
+                        "unknown `using` value `{using}`, expected `composite`, `docker` or a \
+                         Node.js version such as `node24`"
+                    ))
+                }),
+        }
+    }
+}
+
+impl TryFrom<RawRuns> for Runs {
+    type Error = String;
+
+    fn try_from(runs: RawRuns) -> Result<Self, Self::Error> {
+        let RawRuns {
+            using,
+            main,
+            pre,
+            pre_if,
+            post,
+            post_if,
+            steps,
+            image,
+            args,
+            env,
+            entrypoint,
+            pre_entrypoint,
+            post_entrypoint,
+        } = runs;
+        let missing = |key: &str| format!("missing field `{key}` in `runs`");
+        let node = match using {
+            Using::Composite => {
+                let steps = steps.ok_or_else(|| missing("steps"))?;
+                return Ok(Self::Composite(Composite { steps }));
+            }
+            Using::Docker => {
+                let image = image.ok_or_else(|| missing("image"))?;
+                return Ok(Self::Docker(Docker {
+                    image,
+                    args,
+                    env,
+                    entrypoint,
+                    pre_entrypoint,
+                    post_entrypoint,
+                }));
+            }
+            Using::Node(node) => node,
+        };
+        let main = main.ok_or_else(|| missing("main"))?;
+        Ok(Self::JavaScript(JavaScript {
+            using: node,
+            main,
+            pre,
+            pre_if,
+            post,
+            post_if,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Manifest;
+    use similar_asserts::assert_eq as sim_assert_eq;
+
+    /// Parses a manifest with the given flow-style `runs` mapping and returns its error.
+    fn runs_error(runs: &str) -> String {
+        format!("{{name: a, description: b, runs: {runs}}}")
+            .parse::<Manifest>()
+            .expect_err("invalid runs")
+            .to_string()
+    }
+
+    #[test]
+    fn rejects_an_unknown_using() {
+        let error = runs_error("{using: python, main: main.py}");
+        assert!(error.contains("unknown `using` value `python`"), "{error}");
+    }
+
+    #[test]
+    fn reads_any_node_version_and_any_case() {
+        let manifest: Manifest = "{name: a, description: b, runs: {using: Node26, main: index.js}}"
+            .parse()
+            .expect("node26 manifest");
+        assert!(matches!(
+            manifest.runs,
+            crate::Runs::JavaScript(ref js) if js.using == crate::Node { major: 26 }
+        ));
+
+        let manifest: Manifest =
+            "{name: a, description: b, runs: {using: Docker, image: Dockerfile}}"
+                .parse()
+                .expect("docker manifest");
+        assert!(matches!(manifest.runs, crate::Runs::Docker(_)));
+    }
+
+    #[test]
+    fn rejects_runs_without_using() {
+        assert!(
+            runs_error("{main: index.js}").starts_with("runs: missing field `using`"),
+            "missing `using`"
+        );
+    }
+
+    #[test]
+    fn rejects_runs_without_the_keys_of_their_form() {
+        sim_assert_eq!(
+            runs_error("{using: node20}"),
+            "missing field `main` in `runs`"
+        );
+        sim_assert_eq!(
+            runs_error("{using: composite}"),
+            "missing field `steps` in `runs`"
+        );
+        sim_assert_eq!(
+            runs_error("{using: docker, main: index.js}"),
+            "missing field `image` in `runs`"
+        );
+    }
+}

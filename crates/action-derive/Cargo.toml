@@ -37,12 +37,10 @@ rustc-args = ["--cfg", "docsrs"]
 proc-macro2 = "1"
 syn = { version = "3.0.10", features = ["full"] }
 quote = "1"
-thiserror.workspace = true
 heck = "0.5"
 unicode-ident = "1"
 
-serde.workspace = true
-serde_yaml.workspace = true
+action-model.workspace = true
 
 [dev-dependencies]
 similar-asserts.workspace = true

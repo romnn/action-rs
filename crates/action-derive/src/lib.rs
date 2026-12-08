@@ -3,9 +3,8 @@
 //! Use it through `action-core` with its `derive` feature, which re-exports [`Action`].
 
 mod ident;
-mod manifest;
 
-use manifest::Manifest;
+use action_model::Manifest;
 use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::HashMap;
@@ -97,8 +96,8 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
             r#"a path to an action manifest (action.yml) file needs to be provided with the #[action = "PATH"] attribute"#,
         )
     })?;
-    let manifest = Manifest::from_action_yml(resolve_path(path.value()))
-        .map_err(|err| syn::Error::new_spanned(&path, err))?;
+    let manifest = Manifest::from_path(resolve_path(path.value()))
+        .map_err(|err| syn::Error::new_spanned(&path, error_chain(&err)))?;
     check_generated_names(&manifest, &path)?;
 
     let input_enum_variants: Vec<_> = manifest
@@ -182,6 +181,17 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
         #input_impl
         #parse_impl
     })
+}
+
+/// Renders `err` followed by each of its causes, separated by `: `.
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut message = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        message = format!("{message}: {cause}");
+        source = cause.source();
+    }
+    message
 }
 
 /// Rejects an input whose generated accessor or enum variant clashes with another generated item.

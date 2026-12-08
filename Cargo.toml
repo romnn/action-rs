@@ -27,9 +27,11 @@ opt-level = 'z'
 [workspace.dependencies]
 action-core = { path = "crates/action-core" }
 action-derive = { path = "crates/action-derive" }
+action-model = { path = "crates/action-model" }
 
 thiserror = "2"
 parking_lot = "0"
+indexmap = { version = "2", features = ["serde"] }
 
 # serialization
 serde = { version = "1", features = ["derive"] }
