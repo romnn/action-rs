@@ -89,7 +89,10 @@ pub struct Docker {
     pub post_if: Option<String>,
 }
 
-/// The keys of every form of `runs`, read in one pass and then checked by `using`.
+/// The keys of every form of `runs`, read in one pass and then sorted out by `using`.
+///
+/// Keys of the other forms are ignored, as unknown keys are elsewhere in the manifest: the model
+/// reads what it exposes and leaves checking the manifest against GitHub's schema to the runner.
 ///
 /// A tagged enum would buffer the mapping before reading it, so `serde_yaml` would no longer turn a
 /// scalar such as `1` into the string the model wants, nor report the line of an error.
@@ -105,8 +108,10 @@ struct RawRuns {
     post_if: Option<String>,
     steps: Option<Vec<serde_yaml::Mapping>>,
     image: Option<String>,
-    args: Option<Vec<String>>,
-    env: Option<IndexMap<String, String>>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: IndexMap<String, String>,
     entrypoint: Option<String>,
     #[serde(rename = "pre-entrypoint")]
     pre_entrypoint: Option<String>,
@@ -162,65 +167,17 @@ impl TryFrom<RawRuns> for Runs {
             pre_entrypoint,
             post_entrypoint,
         } = runs;
-        // Keys of every runtime, so each form can reject the keys of the others as the runner's
-        // schema does.
-        let present = [
-            ("main", main.is_some()),
-            ("pre", pre.is_some()),
-            ("pre-if", pre_if.is_some()),
-            ("post", post.is_some()),
-            ("post-if", post_if.is_some()),
-            ("steps", steps.is_some()),
-            ("image", image.is_some()),
-            ("args", args.is_some()),
-            ("env", env.is_some()),
-            ("entrypoint", entrypoint.is_some()),
-            ("pre-entrypoint", pre_entrypoint.is_some()),
-            ("post-entrypoint", post_entrypoint.is_some()),
-        ];
-        let (kind, allowed): (&str, &[&str]) = match using {
-            Using::Node(_) => (
-                "a JavaScript",
-                &["main", "pre", "pre-if", "post", "post-if"],
-            ),
-            Using::Composite => ("a composite", &["steps"]),
-            Using::Docker => (
-                "a Docker",
-                &[
-                    "image",
-                    "args",
-                    "env",
-                    "entrypoint",
-                    "pre-entrypoint",
-                    "post-entrypoint",
-                    "pre-if",
-                    "post-if",
-                ],
-            ),
-        };
-        if let Some((key, _)) = present
-            .iter()
-            .find(|(key, present)| *present && !allowed.contains(key))
-        {
-            return Err(format!("`{key}` is not allowed in `runs` of {kind} action"));
-        }
-        // A required value that is missing or empty.
-        let required = |key: &str, value: Option<String>| {
-            value
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| format!("missing field `{key}` in `runs`"))
-        };
-
+        let missing = |key: &str| format!("missing field `{key}` in `runs`");
         let node = match using {
             Using::Composite => {
-                let steps = steps.ok_or_else(|| "missing field `steps` in `runs`".to_string())?;
+                let steps = steps.ok_or_else(|| missing("steps"))?;
                 return Ok(Self::Composite(Composite { steps }));
             }
             Using::Docker => {
                 return Ok(Self::Docker(Docker {
-                    image: required("image", image)?,
-                    args: args.unwrap_or_default(),
-                    env: env.unwrap_or_default(),
+                    image: image.ok_or_else(|| missing("image"))?,
+                    args,
+                    env,
                     entrypoint,
                     pre_entrypoint,
                     post_entrypoint,
@@ -230,7 +187,7 @@ impl TryFrom<RawRuns> for Runs {
             }
             Using::Node(node) => node,
         };
-        let main = required("main", main)?;
+        let main = main.ok_or_else(|| missing("main"))?;
         Ok(Self::JavaScript(JavaScript {
             using: node,
             main,
@@ -265,31 +222,6 @@ mod tests {
     fn rejects_a_malformed_node_version() {
         let error = runs_error("{using: node+24, main: index.js}");
         assert!(error.contains("unknown `using` value `node+24`"), "{error}");
-    }
-
-    #[test]
-    fn rejects_keys_of_another_runtime() {
-        let error = runs_error("{using: node24, main: index.js, image: Dockerfile}");
-        assert!(
-            error.contains("`image` is not allowed in `runs` of a JavaScript action"),
-            "{error}"
-        );
-        let error = runs_error("{using: node24, main: index.js, args: []}");
-        assert!(
-            error.contains("`args` is not allowed in `runs` of a JavaScript action"),
-            "{error}"
-        );
-        let error = runs_error("{using: docker, image: Dockerfile, main: index.js}");
-        assert!(
-            error.contains("`main` is not allowed in `runs` of a Docker action"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn rejects_an_empty_entry_point() {
-        let error = runs_error("{using: node24, main: ''}");
-        assert!(error.contains("missing field `main` in `runs`"), "{error}");
     }
 
     #[test]
