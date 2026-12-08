@@ -211,7 +211,8 @@ impl CommandBuilder {
 
 /// A workflow command, displayed as `::name key=value,...::message` for the runner to read.
 ///
-/// Property values are escaped when displayed, while the message is written as is.
+/// Displaying escapes the message and the property values, and leaves out properties whose value
+/// is empty.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Command {
     name: String,
@@ -220,7 +221,7 @@ pub struct Command {
 }
 
 impl Command {
-    /// Creates a command from its name, message and properties, without escaping any of them.
+    /// Creates a command from its name, message and properties, which are escaped when displayed.
     #[must_use]
     pub fn new(name: String, message: String, props: HashMap<String, String>) -> Self {
         Self {
@@ -235,19 +236,14 @@ impl std::fmt::Display for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         const CMD_STRING: &str = "::";
         write!(f, "{}{}", CMD_STRING, self.name)?;
-        if !self.props.is_empty() {
-            write!(f, " ")?;
+        let mut props = self.props.iter().filter(|(_, value)| !value.is_empty());
+        if let Some((key, value)) = props.next() {
+            write!(f, " {key}={}", utils::escape_property(value))?;
         }
-        for (i, (k, v)) in self.props.iter().enumerate() {
-            if i > 0 {
-                write!(f, ",")?;
-            }
-            if v.is_empty() {
-                continue;
-            }
-            write!(f, "{k}={}", utils::escape_property(v))?;
+        for (key, value) in props {
+            write!(f, ",{key}={}", utils::escape_property(value))?;
         }
-        write!(f, "{}{}", CMD_STRING, self.message)
+        write!(f, "{}{}", CMD_STRING, utils::escape_data(&self.message))
     }
 }
 
@@ -561,4 +557,44 @@ pub async fn group<T>(name: impl Into<String>, fut: impl std::future::Future<Out
 
     end_group();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CommandBuilder;
+    use similar_asserts::assert_eq as sim_assert_eq;
+
+    #[test]
+    fn command_without_properties() {
+        let cmd = CommandBuilder::new("endgroup", "").build();
+        sim_assert_eq!(cmd.to_string(), "::endgroup::");
+    }
+
+    #[test]
+    fn command_skips_empty_properties() {
+        // Empty values must not leave separators behind, wherever the map places them.
+        let cmd = CommandBuilder::new("notice", "message")
+            .property("title", "")
+            .property("file", "src/lib.rs")
+            .property("line", "")
+            .build();
+        sim_assert_eq!(cmd.to_string(), "::notice file=src/lib.rs::message");
+
+        let cmd = CommandBuilder::new("notice", "message")
+            .property("title", "")
+            .build();
+        sim_assert_eq!(cmd.to_string(), "::notice::message");
+    }
+
+    #[test]
+    fn command_escapes_message_and_properties() {
+        // A newline in the message would otherwise end the command early.
+        let cmd = CommandBuilder::new("error", "100% failed\nsee log")
+            .property("title", "a,b: c")
+            .build();
+        sim_assert_eq!(
+            cmd.to_string(),
+            "::error title=a%2Cb%3A c::100%25 failed%0Asee log"
+        );
+    }
 }

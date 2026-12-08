@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Workflow commands escape their message**, so a message with a newline or `%` reaches the
+  runner intact, and properties with empty values no longer leave stray commas behind.
 - **The `Action` derive reports a missing or malformed `#[action]` attribute, or an unreadable
   manifest, as a compile error** pointing at the attribute or the type, instead of panicking in
   the compiler.
