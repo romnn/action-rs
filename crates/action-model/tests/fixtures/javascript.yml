@@ -1,0 +1,32 @@
+name: Setup tool
+description: Downloads a tool and adds it to the PATH
+author: Octo Org
+inputs:
+  version:
+    description: Version of the tool to install
+    required: true
+  token:
+    description: GitHub token for downloading releases
+    required: false
+    default: ${{ github.token }}
+  cache:
+    description: Cache the download
+    default: true
+  architecture:
+    description: Architecture of the tool
+    deprecationMessage: The architecture is detected from the runner
+outputs:
+  path:
+    description: Path of the installed tool
+  cache-hit:
+    description: Whether the tool came from the cache
+runs:
+  using: node24
+  main: dist/main/index.js
+  pre: dist/pre/index.js
+  pre-if: runner.os == 'Linux'
+  post: dist/post/index.js
+  post-if: success()
+branding:
+  icon: download-cloud
+  color: blue

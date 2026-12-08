@@ -1,0 +1,25 @@
+name: Lint shell scripts
+description: Runs shellcheck in a container
+author: Octo Org
+inputs:
+  severity:
+    description: Minimum severity to report
+    default: warning
+runs:
+  using: docker
+  image: Dockerfile
+  args:
+    - --severity
+    - ${{ inputs.severity }}
+    - 2
+  env:
+    SHELLCHECK_OPTS: -e SC1091
+    COLOR: false
+  pre-entrypoint: /setup.sh
+  entrypoint: /entrypoint.sh
+  post-entrypoint: /cleanup.sh
+  pre-if: runner.os == 'linux'
+  post-if: always()
+branding:
+  icon: terminal
+  color: gray-dark

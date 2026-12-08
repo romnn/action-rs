@@ -26,14 +26,12 @@ dependencies = [
 name = "action-derive"
 version = "0.0.13"
 dependencies = [
+ "action-model",
  "heck",
  "proc-macro2",
  "quote",
- "serde",
- "serde_yaml",
  "similar-asserts",
  "syn",
- "thiserror",
  "unicode-ident",
 ]
 
@@ -67,6 +65,13 @@ version = "0.0.13"
 [[package]]
 name = "action-model"
 version = "0.0.13"
+dependencies = [
+ "indexmap",
+ "serde",
+ "serde_yaml",
+ "similar-asserts",
+ "thiserror",
+]
 
 [[package]]
 name = "action-tool-cache"
@@ -222,6 +227,7 @@ checksum = "cea70ddb795996207ad57735b50c5982d8844f38ba9ee5f1aedcfb708a2aa11e"
 dependencies = [
  "equivalent",
  "hashbrown",
+ "serde",
 ]
 
 [[package]]

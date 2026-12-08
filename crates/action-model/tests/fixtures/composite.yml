@@ -1,0 +1,31 @@
+name: Build and test
+description: Builds the project and runs its tests
+inputs:
+  toolchain:
+    description: Rust toolchain to use
+    default: stable
+outputs:
+  report:
+    description: Path of the test report
+    value: ${{ steps.test.outputs.report }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      with:
+        path: target
+        key: ${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+    - name: Test
+      id: test
+      if: ${{ inputs.toolchain != '' }}
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      continue-on-error: true
+      env:
+        RUST_BACKTRACE: 1
+      run: |
+        cargo +${{ inputs.toolchain }} test
+        echo "report=target/report.xml" >> "$GITHUB_OUTPUT"
+branding:
+  icon: check-circle
+  color: green
