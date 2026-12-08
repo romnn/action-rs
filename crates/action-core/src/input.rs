@@ -16,17 +16,17 @@ pub struct Input<'a> {
     pub required: Option<bool>,
 }
 
-/// Returns the environment variable that holds input `name`.
+/// Returns the environment variable the runner sets for input `name`.
 ///
-/// The runner exposes an input as `INPUT_` followed by its name, with spaces replaced by `_` and
-/// letters uppercased.
-/// A name that already starts with exactly `INPUT_` does not get the prefix twice.
-/// Only ASCII letters are uppercased, and a name that is not valid UTF-8, which no manifest can
-/// declare, has its invalid bytes replaced.
+/// That is `INPUT_` followed by `name`, with spaces replaced by `_` and letters uppercased.
+/// Input names come from the UTF-8 action manifest, so invalid bytes are replaced.
 pub fn env_var_name(name: impl AsRef<OsStr>) -> OsString {
-    let name = name.as_ref().to_string_lossy();
-    let name = name.strip_prefix("INPUT_").unwrap_or(&name);
-    format!("INPUT_{}", name.replace(' ', "_").to_ascii_uppercase()).into()
+    let name = name
+        .as_ref()
+        .to_string_lossy()
+        .replace(' ', "_")
+        .to_uppercase();
+    format!("INPUT_{name}").into()
 }
 
 /// A type that input values can be parsed into.
@@ -177,14 +177,11 @@ mod tests {
     #[test]
     fn test_env_name() {
         sim_assert_eq!(super::env_var_name("some-input"), "INPUT_SOME-INPUT");
-        sim_assert_eq!(super::env_var_name("INPUT_some-input"), "INPUT_SOME-INPUT");
-        sim_assert_eq!(super::env_var_name("INPUT_SOME-INPUT"), "INPUT_SOME-INPUT");
-        sim_assert_eq!(
-            super::env_var_name("test-INPUT_SOME-INPUT"),
-            "INPUT_TEST-INPUT_SOME-INPUT"
-        );
         sim_assert_eq!(super::env_var_name("some input"), "INPUT_SOME_INPUT");
-        sim_assert_eq!(super::env_var_name("INPUT_some input"), "INPUT_SOME_INPUT");
+        sim_assert_eq!(super::env_var_name("café"), "INPUT_CAFÉ");
+
+        // The runner prefixes every name, including one that already starts with `INPUT_`.
+        sim_assert_eq!(super::env_var_name("INPUT_token"), "INPUT_INPUT_TOKEN");
     }
 
     #[test]

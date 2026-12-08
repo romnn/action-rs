@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- **Spaces in input names become `_`**, so an input named `my input` is read from
-  `INPUT_MY_INPUT` as the runner sets it.
+- **Breaking: input names map to environment variables exactly as the runner sets them.**
+  Spaces become `_` and all letters are uppercased, so `my input` is read from `INPUT_MY_INPUT`,
+  and a name starting with `INPUT_` gets the prefix like any other.
 - **Breaking: workflow commands escape their message**, so a message with a newline or `%`
   reaches the runner intact.
   Pass raw values, also to `set_secret`: a message escaped with `utils::escape_data` beforehand
