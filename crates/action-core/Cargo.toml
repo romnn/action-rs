@@ -40,6 +40,7 @@ uuid = { version = "1", features = ["v4"] }
 action-derive = { workspace = true, optional = true }
 
 [dev-dependencies]
+indoc.workspace = true
 color-eyre.workspace = true
 similar-asserts.workspace = true
 

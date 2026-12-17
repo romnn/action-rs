@@ -613,6 +613,7 @@ mod tests {
     use super::{CommandBuilder, CommandError, EOL, FileCommandError};
     use crate::env::EnvMap;
     use crate::test_support::TempFile;
+    use indoc::{formatdoc, indoc};
     use similar_asserts::assert_eq as sim_assert_eq;
 
     #[test]
@@ -670,7 +671,10 @@ mod tests {
     fn set_output_appends_to_the_output_file() {
         let file = TempFile::new("");
         let env = EnvMap::from_iter([("GITHUB_OUTPUT", file.path())]);
-        super::set_output(&env, "digest", "sha256:abc\nsecond line").expect("set output");
+        let value = indoc! {"
+            sha256:abc
+            second line"};
+        super::set_output(&env, "digest", value).expect("set output");
 
         // A heredoc record keeps a multiline value intact.
         let contents = file.contents();
@@ -694,7 +698,9 @@ mod tests {
         super::add_path(&env, "/opt/tool/bin").expect("add path");
         sim_assert_eq!(
             file.contents(),
-            format!("/opt/earlier/bin\n/opt/tool/bin{EOL}")
+            formatdoc! {"
+                /opt/earlier/bin
+                /opt/tool/bin{EOL}"}
         );
     }
 
@@ -749,7 +755,10 @@ mod tests {
     #[test]
     fn command_escapes_message_and_properties() {
         // A newline in the message would otherwise end the command early.
-        let cmd = CommandBuilder::new("error", "100% failed\nsee log")
+        let message = indoc! {"
+            100% failed
+            see log"};
+        let cmd = CommandBuilder::new("error", message)
             .property("title", "a,b: c")
             .build();
         sim_assert_eq!(

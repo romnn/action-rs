@@ -208,6 +208,7 @@ mod tests {
     use super::{HashFilesOptions, hash_files};
     use crate::test_support::{TempDir, symlink};
     use action_core::env::EnvMap;
+    use indoc::formatdoc;
 
     /// The hash of the files of [`workspace_tree`] that `**/*.txt` matches in the workspace.
     ///
@@ -338,7 +339,11 @@ mod tests {
 
         // `[z-ab]` is a glob to the search-path parser, so the search path is `ws`, which holds
         // the others, and the walk visits `a`, `b`, then `c`
-        let one_root = format!("{three_roots}\n{}", dir.pattern("ws/[z-ab]/*"));
+        let one_root = formatdoc! {"
+            {three_roots}
+            {}",
+            dir.pattern("ws/[z-ab]/*"),
+        };
         let hash = hash_files(&one_root, options, &EnvMap::default()).expect("hash files");
         assert_eq!(
             hash.as_deref(),

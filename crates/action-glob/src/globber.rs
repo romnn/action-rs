@@ -475,6 +475,7 @@ mod tests {
     use crate::platform;
     use crate::test_support::{TempDir, symlink};
     use action_core::env::EnvMap;
+    use indoc::{formatdoc, indoc};
     use std::path::PathBuf;
 
     fn glob_with(patterns: &str, options: GlobOptions) -> Result<Vec<PathBuf>, GlobError> {
@@ -499,11 +500,12 @@ mod tests {
         assert_eq!(glob(&dir.pattern("[]C]argo.toml")), [] as [PathBuf; 0]);
 
         // After `Cargo.*`, the class `[]C]` matches the `C` of `Cargo.toml`
-        let patterns = format!(
-            "{}\n!{}",
+        let patterns = formatdoc! {"
+            {}
+            !{}",
             dir.pattern("Cargo.*"),
-            dir.pattern("[]C]argo.toml")
-        );
+            dir.pattern("[]C]argo.toml"),
+        };
         assert_eq!(glob(&patterns), [lock]);
     }
 
@@ -698,7 +700,9 @@ mod tests {
     fn relative_patterns_are_rooted_at_the_working_directory() {
         // Tests run in the directory of the crate.
         let cwd = std::env::current_dir().expect("working directory");
-        let found = glob("src/lib.r[s]\n./Cargo.toml");
+        let found = glob(indoc! {"
+            src/lib.r[s]
+            ./Cargo.toml"});
         assert_eq!(
             found,
             [cwd.join("src").join("lib.rs"), cwd.join("Cargo.toml")]
@@ -809,11 +813,13 @@ mod tests {
         let b = dir.file("b.txt", "");
 
         // A byte order mark and surrounding whitespace are trimmed, and `\r\n` ends a line
-        let patterns = format!(
-            "\u{feff}{}\r\n\t{}\r\n",
+        let patterns = formatdoc! {"
+            \u{feff}{}\r
+            \t{}\r
+            ",
             dir.pattern("a.txt"),
-            dir.pattern("b.txt")
-        );
+            dir.pattern("b.txt"),
+        };
         assert_eq!(glob(&patterns), [a.clone(), b.clone()]);
 
         // A lone `\r` ends a line only on Windows

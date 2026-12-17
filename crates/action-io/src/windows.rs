@@ -273,6 +273,14 @@ mod tests {
         EnvMap::from_iter([("PATH", path.as_os_str()), ("PATHEXT", OsStr::new(pathext))])
     }
 
+    /// Keeps `file` open on another thread for `duration`, then closes it.
+    fn close_after(file: std::fs::File, duration: Duration) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let _file = file;
+            std::thread::sleep(duration);
+        })
+    }
+
     #[test]
     fn recognizes_rooted_paths() {
         for rooted in [
@@ -436,10 +444,7 @@ mod tests {
             .share_mode(0)
             .open(&file)
             .expect("open file without sharing");
-        let holder = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1200));
-            drop(held);
-        });
+        let holder = close_after(held, Duration::from_millis(1200));
 
         rm_rf(&file).await.expect("remove file once released");
         holder.join().expect("release file");
@@ -493,13 +498,14 @@ mod tests {
 
         // A handle that shares nothing keeps the identity check from opening the destination,
         // which must not count as a different file.
-        let held = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&dest)
-            .expect("open file without sharing");
-        let result = cp(&source, &dest, CopyOptions::default()).await;
-        drop(held);
+        let result = {
+            let _held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&dest)
+                .expect("open file without sharing");
+            cp(&source, &dest, CopyOptions::default()).await
+        };
         assert!(
             matches!(result, Err(Error::Metadata { .. })),
             "unexpected result {result:?}"
@@ -517,13 +523,14 @@ mod tests {
 
         // A handle on the junction itself keeps the junction probe, which shares nothing, from
         // opening it, which must not turn the junction into a symbolic link.
-        let held = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(source.join("link"))
-            .expect("open junction");
-        let result = cp(&source, &dest, RECURSIVE).await;
-        drop(held);
+        let result = {
+            let _held = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(source.join("link"))
+                .expect("open junction");
+            cp(&source, &dest, RECURSIVE).await
+        };
         assert!(
             matches!(result, Err(Error::Copy { .. })),
             "unexpected result {result:?}"

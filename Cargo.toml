@@ -45,6 +45,7 @@ serde_yaml = "0"
 serde_json = "1"
 
 # testing
+indoc = "2"
 color-eyre = { version = "0", default-features = false, features = ["track-caller"] }
 similar-asserts = "2.0.0"
 

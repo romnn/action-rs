@@ -16,6 +16,7 @@ version = "0.0.13"
 dependencies = [
  "action-derive",
  "color-eyre",
+ "indoc",
  "parking_lot",
  "similar-asserts",
  "thiserror",
@@ -40,6 +41,7 @@ name = "action-exec"
 version = "0.0.13"
 dependencies = [
  "action-core",
+ "indoc",
  "rustix",
  "thiserror",
  "tokio",
@@ -62,6 +64,7 @@ name = "action-glob"
 version = "0.0.13"
 dependencies = [
  "action-core",
+ "indoc",
  "sha2",
  "thiserror",
  "uuid",
@@ -322,6 +325,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "indoc"
+version = "2.0.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a37b2691796cffeb8a8cd305ac66e65841559f147f4e63231d0eafa4db5384d1"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -490,6 +502,12 @@ dependencies = [
  "linux-raw-sys",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "rustversion"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "ryu"
