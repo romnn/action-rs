@@ -71,6 +71,29 @@ checksum_source = "mise-versions"
 url = "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-pc-windows-msvc-v0.23.0.zip"
 url_api = "https://api.github.com/repos/rustsec/rustsec/releases/assets/731651972"
 
+[[tools.ast-grep]]
+version = "0.51.4"
+backend = "aqua:ast-grep/ast-grep"
+specifiers = ["latest"]
+
+[tools.ast-grep."platforms.linux-x64"]
+checksum = "sha256:d45e3e09868fe7feda84a8d3ea507529c651b5a251e4a39b628a4030180b02e1"
+checksum_source = "mise-versions"
+url = "https://github.com/ast-grep/ast-grep/releases/download/0.51.4/app-x86_64-unknown-linux-gnu.zip"
+url_api = "https://api.github.com/repos/ast-grep/ast-grep/releases/assets/871879246"
+
+[tools.ast-grep."platforms.macos-arm64"]
+checksum = "sha256:84f40ecf1732d4c3adf62a1a5e4b4d02f825f05cf82acdfcd71a85e7100fea2c"
+checksum_source = "mise-versions"
+url = "https://github.com/ast-grep/ast-grep/releases/download/0.51.4/app-aarch64-apple-darwin.zip"
+url_api = "https://api.github.com/repos/ast-grep/ast-grep/releases/assets/871895237"
+
+[tools.ast-grep."platforms.windows-x64"]
+checksum = "sha256:815abb95d923b4468dc5cae419b8e5af337de2622711cff51545539294114295"
+checksum_source = "mise-versions"
+url = "https://github.com/ast-grep/ast-grep/releases/download/0.51.4/app-x86_64-pc-windows-msvc.zip"
+url_api = "https://api.github.com/repos/ast-grep/ast-grep/releases/assets/871894247"
+
 [[tools."github:est31/cargo-udeps"]]
 version = "0.1.61"
 backend = "github:est31/cargo-udeps"
@@ -93,6 +116,29 @@ checksum = "sha256:6920b6f493f0c13a28e32522ccb7efffcc57c8849d887366b19c599dc2238
 checksum_source = "mise-versions"
 url = "https://github.com/est31/cargo-udeps/releases/download/v0.1.61/cargo-udeps-v0.1.61-x86_64-pc-windows-msvc.zip"
 url_api = "https://api.github.com/repos/est31/cargo-udeps/releases/assets/407804338"
+
+[[tools."github:romnn/ast-grep-rules"]]
+version = "0.1.0"
+backend = "github:romnn/ast-grep-rules"
+specifiers = ["latest"]
+
+[tools."github:romnn/ast-grep-rules"."platforms.linux-x64"]
+checksum = "sha256:501fcc25c94d8684e4974759f143966dcc1ea2f697b622c4b20785f70be12e32"
+url = "https://github.com/romnn/ast-grep-rules/releases/download/v0.1.0/ast-grep-rules.tar.gz"
+url_api = "https://api.github.com/repos/romnn/ast-grep-rules/releases/assets/892838707"
+provenance = "github-attestations"
+
+[tools."github:romnn/ast-grep-rules"."platforms.macos-arm64"]
+checksum = "sha256:501fcc25c94d8684e4974759f143966dcc1ea2f697b622c4b20785f70be12e32"
+url = "https://github.com/romnn/ast-grep-rules/releases/download/v0.1.0/ast-grep-rules.tar.gz"
+url_api = "https://api.github.com/repos/romnn/ast-grep-rules/releases/assets/892838707"
+provenance = "github-attestations"
+
+[tools."github:romnn/ast-grep-rules"."platforms.windows-x64"]
+checksum = "sha256:501fcc25c94d8684e4974759f143966dcc1ea2f697b622c4b20785f70be12e32"
+url = "https://github.com/romnn/ast-grep-rules/releases/download/v0.1.0/ast-grep-rules.tar.gz"
+url_api = "https://api.github.com/repos/romnn/ast-grep-rules/releases/assets/892838707"
+provenance = "github-attestations"
 
 [[tools."github:romnn/bumpversion"]]
 version = "0.0.14"

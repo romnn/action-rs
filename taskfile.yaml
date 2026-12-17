@@ -34,7 +34,12 @@ tasks:
   clean:
     desc: "remove all build output"
     cmds:
-      - cargo clean {{.CLI_ARGS}}
+      # An argument such as `-p` would make it remove less than all build output. A command,
+      # unlike a precondition, also runs under `--force`.
+      - >-
+        test -z {{shellQuote .CLI_ARGS}} || { echo "clean takes no arguments: run \`cargo clean
+        …\` for less, or \`task --dry clean\` to preview" >&2; exit 1; }
+      - cargo clean
 
   docs:
     desc: "open documentation preview"
@@ -42,6 +47,11 @@ tasks:
       RUSTDOCFLAGS: "--cfg docsrs"
     cmds:
       - cargo +nightly watchdoc --all-features {{.CLI_ARGS}}
+
+  cooldown:check:
+    desc: "fail if any resolved dependency is younger than the cooldown"
+    cmds:
+      - "cooldown check --sync {{.CLI_ARGS}}"
 
   outdated:
     desc: "list outdated deps (incl. new majors): adoptable now vs still in cooldown"
@@ -118,20 +128,44 @@ tasks:
       - cargo fc nextest run -P default --all-targets --no-tests warn {{.CLI_ARGS}}
 
   lint:
-    desc: "lint cargo workspace"
+    desc: "lint the workspace with clippy and ast-grep"
     cmds:
       - cargo lint --workspace --all-features {{.CLI_ARGS}}
+      - task: lint:ast
 
   lint:fc:
-    desc: "lint cargo workspace for all targets and feature combinations"
+    desc: "lint the workspace for all targets and feature combinations, then with ast-grep"
     cmds:
       - cargo fc lint {{.CLI_ARGS}}
+      - task: lint:ast
 
   lint:fix:
     desc: "lint and fix cargo workspace"
     aliases: [fix]
     cmds:
       - cargo fixit --workspace --all-features {{.CLI_ARGS}}
+      - task: lint:ast
+
+  lint:ast:
+    desc: "lint source structure with ast-grep"
+    cmds:
+      # Without COLORFGBG, ast-grep asks the terminal for its background color and stops listening
+      # after 20 ms; a terminal that answers later leaves the raw reply in the shell's input.
+      - COLORFGBG="${COLORFGBG:-15;0}" ast-grep scan {{.CLI_ARGS}}
+
+  ast-grep:shared:check:
+    desc: "check that .ast-grep/shared holds the rule packs mise.lock pins"
+    cmds:
+      # The tool's postinstall hook rewrites the copy from the locked release.
+      - mise install --locked github:romnn/ast-grep-rules
+      - |
+        set -e
+        status=$(git status --porcelain --untracked-files=all --ignored=matching -- .ast-grep/shared)
+        if [ -n "$status" ]; then
+          echo "$status"
+          echo "commit .ast-grep/shared together with the mise.lock that pins it" >&2
+          exit 1
+        fi
 
   lint:actions:
     desc: "lint github actions"

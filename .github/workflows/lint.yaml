@@ -30,7 +30,7 @@ jobs:
       - run:
           mise install task zig github:romnn/cargo-feature-combinations
           aqua:rustsec/rustsec/cargo-audit github:est31/cargo-udeps
-          github:rust-cross/cargo-zigbuild
+          github:rust-cross/cargo-zigbuild ast-grep
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@nightly
       - name: Install Rust stable
@@ -45,6 +45,8 @@ jobs:
         run: task audit
       - name: Check for unused dependencies
         run: task unused-dependencies
+      - name: Check the shared ast-grep rules
+        run: task ast-grep:shared:check
       - name: Lint (all feature combinations × targets)
         run: task lint:fc
 
@@ -62,3 +64,24 @@ jobs:
       - run: mise install task typos
       - name: Spellcheck
         run: task spellcheck
+
+  cooldown:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          auto_update: true
+          install: false
+          cache: true
+          env: false
+      - run: mise install task github:romnn/cooldown
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      # cooldown reads the graph with `cargo metadata --locked --offline`, which needs the
+      # registry index and crates a fresh runner lacks.
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+      - name: Check dependency ages
+        run: task cooldown:check -- --no-progress
