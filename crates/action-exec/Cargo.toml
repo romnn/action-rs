@@ -40,6 +40,7 @@ action-core.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+indoc.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 uuid.workspace = true
 

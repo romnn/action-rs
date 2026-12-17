@@ -2,6 +2,7 @@
 
 use crate::{Exec, ExecError, Output, command_line};
 use action_core::env::{EnvMap, OsEnv};
+use indoc::indoc;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -51,7 +52,11 @@ cfg_select! {
         fn write_echo_script(dir: &Path) {
             use std::os::unix::fs::PermissionsExt as _;
             let path = dir.join("echo-arg");
-            std::fs::write(&path, "#!/bin/sh\necho \"$1\"\n").expect("write script");
+            let script = indoc! {r#"
+                #!/bin/sh
+                echo "$1"
+            "#};
+            std::fs::write(&path, script).expect("write script");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .expect("make script executable");
         }
@@ -102,7 +107,10 @@ async fn returns_an_ignored_exit_code() {
 #[tokio::test]
 async fn writes_input_to_stdin() {
     let output = shell("cat", "findstr /R .")
-        .input("hello\nworld\n")
+        .input(indoc! {"
+            hello
+            world
+        "})
         .output(&OsEnv)
         .await
         .expect("run");
@@ -204,7 +212,12 @@ async fn passes_a_last_line_without_a_newline() {
 
     // The last line is passed when the output ends, and keeps its `\r` since no `\n` follows.
     assert_eq!(stdout_lines, ["one", "progress\r"]);
-    assert_eq!(output.stdout, "one\r\nprogress\r");
+    assert_eq!(
+        output.stdout,
+        indoc! {"
+            one\r
+            progress\r"}
+    );
 }
 
 #[tokio::test]
@@ -375,11 +388,11 @@ async fn resolves_relative_path_entries_to_absolute_paths() {
 #[tokio::test]
 async fn skips_candidates_that_cannot_be_executed() {
     let not_executable = TempDir::new();
-    std::fs::write(
-        not_executable.path().join("echo-arg"),
-        "#!/bin/sh\necho wrong\n",
-    )
-    .expect("write script");
+    let script = indoc! {"
+        #!/bin/sh
+        echo wrong
+    "};
+    std::fs::write(not_executable.path().join("echo-arg"), script).expect("write script");
     let executable = TempDir::new();
     write_echo_script(executable.path());
 

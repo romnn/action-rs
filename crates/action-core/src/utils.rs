@@ -13,7 +13,7 @@ pub fn to_posix_path(path: impl AsRef<str>) -> String {
 ///
 /// On Linux, / will be replaced with \\.
 pub fn to_win32_path(path: impl AsRef<str>) -> String {
-    path.as_ref().replace('/', "\\")
+    path.as_ref().replace('/', r"\")
 }
 
 /// `toPlatformPath` converts the given path to a platform-specific path.

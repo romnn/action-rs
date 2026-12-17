@@ -363,6 +363,7 @@ mod tests {
     use super::{EOL, HeadingLevel, ImageOptions, ListKind, Summary, SummaryError, TableCell};
     use crate::env::EnvMap;
     use crate::test_support::TempFile;
+    use indoc::formatdoc;
     use similar_asserts::assert_eq as sim_assert_eq;
 
     /// Renders a summary holding only what `add` appends, without its trailing line ending.
@@ -527,7 +528,12 @@ mod tests {
         // A written part is not written again when the summary grows.
         let mut summary = summary.add_raw("second").add_eol();
         summary.write(&env).expect("write summary again");
-        sim_assert_eq!(file.contents(), format!("earlier\nfirst{EOL}second{EOL}"));
+        sim_assert_eq!(
+            file.contents(),
+            formatdoc! {"
+                earlier
+                first{EOL}second{EOL}"}
+        );
         sim_assert_eq!(summary.to_string(), "");
     }
 

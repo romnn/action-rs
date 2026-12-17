@@ -57,10 +57,10 @@ pub trait Parse: Sized {
 #[derive(thiserror::Error, Debug, PartialEq, Eq, Clone)]
 pub enum ParseError {
     /// Not one of `true`, `t`, `yes`, `false`, `f` or `no`, compared case-insensitively.
-    #[error("invalid boolean value \"{0:?}\"")]
+    #[error(r#"invalid boolean value "{0:?}""#)]
     Bool(OsString),
     /// Not a valid unsigned integer.
-    #[error("invalid integer value \"{value:?}\"")]
+    #[error(r#"invalid integer value "{value:?}""#)]
     Int {
         /// The rejected value.
         value: OsString,
