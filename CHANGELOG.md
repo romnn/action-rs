@@ -41,6 +41,9 @@
   files and directory trees on tokio, while `which` and `find_in_path` find a tool in the `PATH`
   of a given environment, with `PATHEXT` on Windows.
 - **Breaking: the placeholder `add` function of `action-io` is removed.**
+- **`set_secret` always writes its command at the start of a line**, ending an unfinished line of
+  earlier output first.
+  The runner otherwise prints the secret to the log and does not mask it.
 - **`set_output` sets an output of the step**, through the file `GITHUB_OUTPUT` names or the
   legacy `set-output` command.
 - **Breaking: inputs are trimmed of surrounding whitespace**, as `getInput` of `@actions/core`
