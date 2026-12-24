@@ -137,12 +137,12 @@ pub async fn mv(
                 path: dest.clone(),
                 source,
             })?;
-    let Some(dest_name) = dest.file_name() else {
-        return Err(move_error(err));
-    };
-    let from = canonical(parent(source)).await?.join(name);
-    let to = canonical(parent(&dest)).await?.join(dest_name);
-    if is_mount_point || from.starts_with(&to) || to.starts_with(&from) {
+    // Canonical paths spell names as the disk does, so names differing only in case still match on
+    // a volume that ignores case.
+    let to = canonical(&dest).await?;
+    let dest_holds_source = canonical(parent(source)).await?.starts_with(&to);
+    let source_holds_dest = source_is_dir && to.starts_with(canonical(source).await?);
+    if is_mount_point || dest_holds_source || source_holds_dest {
         return Err(move_error(err));
     }
 
@@ -274,6 +274,39 @@ mod tests {
             "unexpected result {result:?}"
         );
         assert_eq!(read(&source.join("bin")), "binary");
+    }
+
+    /// The names of the two directories differ from the caller's spelling only in case, so this
+    /// needs a volume that ignores case, as on macOS and Windows.
+    #[tokio::test]
+    async fn keeps_both_when_one_contains_the_other_in_another_case() {
+        let temp = TempDir::new();
+        let tool = temp.path().join("MyTool");
+        let binary = tool.join("bin").join("mytool");
+        write(&binary, "binary");
+        if !temp.path().join("mytool").exists() {
+            eprintln!("skipped: the volume distinguishes case");
+            return;
+        }
+
+        // The destination `mytool` is the directory `MyTool`, which holds the source.
+        let result = mv(&binary, temp.path(), ExistingDestination::Replace).await;
+        assert!(
+            matches!(result, Err(Error::Move { .. })),
+            "unexpected result {result:?}"
+        );
+        assert_eq!(read(&binary), "binary");
+
+        // The destination `mytool/mytool` lies in the source, the directory `MyTool`.
+        let nested = tool.join("mytool");
+        write(&nested.join("kept.txt"), "kept");
+        let source = temp.path().join("mytool");
+        let result = mv(&source, &source, ExistingDestination::Replace).await;
+        assert!(
+            matches!(result, Err(Error::Move { .. })),
+            "unexpected result {result:?}"
+        );
+        assert_eq!(read(&nested.join("kept.txt")), "kept");
     }
 
     #[tokio::test]
