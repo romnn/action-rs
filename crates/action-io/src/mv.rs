@@ -1,6 +1,6 @@
 use crate::{
-    Error, entry_metadata, file_name, link_reaches, metadata, mkdir_p, parent, plain_spelling,
-    platform, reaches_into, rm_rf,
+    Error, entry_metadata, file_name, is_same_entry, link_reaches, metadata, mkdir_p, parent,
+    plain_spelling, platform, reaches_into, rm_rf,
 };
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
@@ -137,12 +137,14 @@ pub async fn mv(
                 path: dest.clone(),
                 source,
             })?;
-    let Some(dest_name) = dest.file_name() else {
-        return Err(move_error(err));
-    };
-    let from = canonical(parent(source)).await?.join(name);
-    let to = canonical(parent(&dest)).await?.join(dest_name);
-    if is_mount_point || from.starts_with(&to) || to.starts_with(&from) {
+    // Only a destination such as `new/..` has no name here.
+    // It leads to a directory that could not be looked up until its parents were created, so the
+    // caller did not name that directory as the one to replace.
+    if is_mount_point
+        || dest.file_name().is_none()
+        || holds(&dest, parent(source)).await?
+        || (source_is_dir && holds(source, &dest).await?)
+    {
         return Err(move_error(err));
     }
 
@@ -153,6 +155,19 @@ pub async fn mv(
 /// Returns `path` without a trailing separator or `.`, naming the entry itself.
 fn plain(path: &Path) -> PathBuf {
     plain_spelling(path).unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Whether the existing `path` is the directory `dir` or lies inside it.
+///
+/// Entries are compared rather than names, since two spellings of a name can be the same entry on a
+/// volume that ignores case.
+async fn holds(dir: &Path, path: &Path) -> Result<bool, Error> {
+    for step in canonical(path).await?.ancestors() {
+        if is_same_entry(step, dir).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Returns the canonical form of the existing `path`.
@@ -274,6 +289,39 @@ mod tests {
             "unexpected result {result:?}"
         );
         assert_eq!(read(&source.join("bin")), "binary");
+    }
+
+    /// The names of the two directories differ from the caller's spelling only in case, so this
+    /// needs a volume that ignores case, as on macOS and Windows.
+    #[tokio::test]
+    async fn keeps_both_when_one_contains_the_other_in_another_case() {
+        let temp = TempDir::new();
+        let tool = temp.path().join("MyTool");
+        let binary = tool.join("bin").join("mytool");
+        write(&binary, "binary");
+        if !temp.path().join("mytool").exists() {
+            eprintln!("skipped: the volume distinguishes case");
+            return;
+        }
+
+        // The destination `mytool` is the directory `MyTool`, which holds the source.
+        let result = mv(&binary, temp.path(), ExistingDestination::Replace).await;
+        assert!(
+            matches!(result, Err(Error::Move { .. })),
+            "unexpected result {result:?}"
+        );
+        assert_eq!(read(&binary), "binary");
+
+        // The destination `mytool/mytool` lies in the source, the directory `MyTool`.
+        let nested = tool.join("mytool");
+        write(&nested.join("kept.txt"), "kept");
+        let source = temp.path().join("mytool");
+        let result = mv(&source, &source, ExistingDestination::Replace).await;
+        assert!(
+            matches!(result, Err(Error::Move { .. })),
+            "unexpected result {result:?}"
+        );
+        assert_eq!(read(&nested.join("kept.txt")), "kept");
     }
 
     #[tokio::test]

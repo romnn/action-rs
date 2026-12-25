@@ -1,6 +1,6 @@
 # 4. `Globber` mirrors `@actions/glob` 0.7.0, and `hash_files` matches the runner
 
-**Status:** accepted · **Date:** 2026-12-08
+**Status:** accepted, except for the default workspace, which [ADR 5](0005-hash-files-takes-the-working-directory-as-the-workspace.md) replaces · **Date:** 2026-12-08
 
 ## Context
 

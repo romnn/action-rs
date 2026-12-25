@@ -2,7 +2,7 @@
 
 use crate::globber::{GlobError, GlobOptions, Globber};
 use crate::pattern::PatternError;
-use action_core::{env, utils::not_empty};
+use action_core::env;
 use sha2::{Digest as _, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read as _};
@@ -31,7 +31,7 @@ pub enum HashFilesError {
     },
 }
 
-/// Options for [`hash_files`], with the defaults of `@actions/glob`.
+/// Options for [`hash_files`], which follow symbolic links by default as `@actions/glob` does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HashFilesOptions {
     follow_symbolic_links: bool,
@@ -60,8 +60,7 @@ impl HashFilesOptions {
 
     /// Sets the workspace, the directory the hashed files must be below.
     ///
-    /// Without it, or when it is empty, the workspace is `GITHUB_WORKSPACE`, or the working
-    /// directory where that is unset or empty.
+    /// Without it, or when it is empty, the workspace is the working directory, as in the runner.
     /// A relative workspace, such as `.`, is below the working directory.
     #[must_use]
     pub fn workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
@@ -78,8 +77,7 @@ impl HashFilesOptions {
 /// Only files below the workspace count; directories and paths outside it are skipped.
 /// The [crate documentation](crate) lists the cases where the hash differs from the runner's.
 ///
-/// The patterns are those of [`Globber`], and `env` gives the home directory for `~` and the
-/// `GITHUB_WORKSPACE` default of the workspace.
+/// The patterns are those of [`Globber`], and `env` gives the home directory for `~`.
 /// Files are read with blocking calls; in async code, call this in `tokio::task::spawn_blocking`
 /// or a similar thread.
 ///
@@ -126,12 +124,11 @@ pub fn hash_files(
     } = options;
     let glob_options = GlobOptions::default().follow_symbolic_links(follow_symbolic_links);
     let globber = Globber::new(patterns, glob_options, env)?;
+    // Relative patterns are rooted at the working directory too, so the two agree on its spelling
+    // where a symbolic link leads to it, unlike `GITHUB_WORKSPACE`.
     let workspace = match workspace.filter(|workspace| !workspace.as_os_str().is_empty()) {
         Some(workspace) => workspace,
-        None => match env.get("GITHUB_WORKSPACE").and_then(not_empty) {
-            Some(workspace) => PathBuf::from(workspace),
-            None => std::env::current_dir().map_err(HashFilesError::WorkingDirectory)?,
-        },
+        None => std::env::current_dir().map_err(HashFilesError::WorkingDirectory)?,
     };
     // A relative workspace is below the working directory, so `.` does not resolve to an empty
     // path, which every path starts with.
@@ -252,13 +249,26 @@ mod tests {
         assert_eq!(hash.as_deref(), Some(EXPECTED_HASH));
     }
 
+    /// `GITHUB_WORKSPACE` keeps a symbolic link in the path of the workspace, which the operating
+    /// system resolves in the working directory.
     #[test]
-    fn workspace_defaults_to_github_workspace() {
-        let dir = workspace_tree();
-        let env = EnvMap::from_iter([("GITHUB_WORKSPACE", dir.join("ws").as_os_str())]);
-        let hash = hash_files(&dir.pattern("**/*.txt"), HashFilesOptions::default(), &env)
-            .expect("hash files");
-        assert_eq!(hash.as_deref(), Some(EXPECTED_HASH));
+    fn workspace_defaults_to_the_working_directory() {
+        let cwd = std::env::current_dir().expect("working directory");
+        let dir = TempDir::new();
+        let link = dir.join("ws");
+        if !symlink(&cwd, &link) {
+            return;
+        }
+        let env = EnvMap::from_iter([("GITHUB_WORKSPACE", link.as_os_str())]);
+        let options = HashFilesOptions::default();
+        let expected =
+            hash_files("Cargo.toml", options.clone().workspace(cwd), &env).expect("hash files");
+        assert!(expected.is_some());
+
+        for options in [options.clone(), options.workspace("")] {
+            let hash = hash_files("Cargo.toml", options, &env).expect("hash files");
+            assert_eq!(hash, expected);
+        }
     }
 
     #[test]
@@ -349,15 +359,6 @@ mod tests {
             hash.as_deref(),
             Some("6093f668fed2d5cdf10644324ed463e9cd1bd1cc99bc1fc31086ec0e615a78df")
         );
-    }
-
-    #[test]
-    fn empty_workspace_falls_back_to_github_workspace() {
-        let dir = workspace_tree();
-        let env = EnvMap::from_iter([("GITHUB_WORKSPACE", dir.join("ws").as_os_str())]);
-        let options = HashFilesOptions::default().workspace("");
-        let hash = hash_files(&dir.pattern("**/*.txt"), options, &env).expect("hash files");
-        assert_eq!(hash.as_deref(), Some(EXPECTED_HASH));
     }
 
     /// A relative workspace is anchored at the working directory, which tests run in, so `.`
