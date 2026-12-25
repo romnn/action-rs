@@ -49,7 +49,6 @@
   legacy `set-output` command.
 - **Breaking: inputs are trimmed of surrounding whitespace**, as `getInput` of `@actions/core`
   does by default, so an input of only whitespace reads as unset.
-  The defaults the `Action` derive falls back to are trimmed the same way, by `input::trim`.
 - **Breaking: `input::get_multiline` trims each line and leaves out blank lines**, where
   `getMultilineInput` of `@actions/core` keeps a line of only whitespace as an empty one.
 - **`ParseInput::parse_required_input` parses an input that must be set**, returning
@@ -102,6 +101,17 @@
   Pass raw values, also to `set_secret`: a message escaped with `utils::escape_data` beforehand
   is now escaped twice.
 - **Properties with empty values no longer leave stray commas** in workflow commands.
+- **Breaking: `Parse::parse` and `Parse::parse_from` no longer fall back to the default an input
+  has in the manifest**, so an input the workflow sets to an empty value is `None`, as the input's
+  generated function already returned, and never the text of a default such as
+  `${{ github.token }}`.
+  The runner passes the defaults to JavaScript and Docker actions itself.
+  A composite action passes each input, its default included, to the step that reads it, as in
+  `INPUT_TOKEN: ${{ inputs.token }}`.
+- **Breaking: the functions the `Action` derive generates for inputs, `get_state` and `is_debug`
+  take the environment to read**, so `MyAction::dry_run::<bool>()` becomes
+  `MyAction::dry_run::<bool>(&OsEnv)`, and a test can pass an `EnvMap`.
+- **Changing the manifest of an `Action` derive rebuilds the crate.**
 - **The `Action` derive reports a missing or malformed `#[action]` attribute, or an unreadable
   manifest, as a compile error** pointing at the attribute or the type, instead of panicking in
   the compiler.

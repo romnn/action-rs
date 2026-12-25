@@ -143,7 +143,11 @@ pub fn set_secret(secret: impl Into<String>) {
 
 /// Reads the inputs an action declares in its manifest, as implemented by the `Action` derive.
 ///
-/// An input without a value maps to its manifest default, or to `None` without one.
+/// An input that is unset or blank maps to `None`, whatever its default in the manifest.
+/// The runner passes the default of an input the workflow leaves out to JavaScript and Docker
+/// actions, so a blank value there is one the workflow, or the default itself, asked for.
+/// A composite action passes each input to its step itself, as in
+/// `INPUT_TOKEN: ${{ inputs.token }}`.
 pub trait Parse {
     /// The enum with one variant per declared input.
     type Input;
@@ -183,12 +187,11 @@ pub fn fail(message: impl std::fmt::Display) {
     std::process::exit(ExitCode::Failure as i32);
 }
 
-/// Gets whether Actions Step Debug is on or not.
+/// Gets whether Actions Step Debug is on or not, as `RUNNER_DEBUG` in `env` says.
 #[must_use]
-pub fn is_debug() -> bool {
-    std::env::var("RUNNER_DEBUG")
-        .map(|v| v.trim() == "1")
-        .unwrap_or(false)
+pub fn is_debug(env: &impl env::Read) -> bool {
+    env.get("RUNNER_DEBUG")
+        .is_some_and(|value| value.to_string_lossy().trim() == "1")
 }
 
 /// Builds a [`Command`] from its name, message and properties.
@@ -600,10 +603,13 @@ pub fn save_state(
     Ok(())
 }
 
-/// Gets the value of an state set by this action's main execution.
+/// Gets the value of a state set by this action's main execution, which the runner passes in `env`.
+///
+/// Returns `None` when the state is not set or not valid Unicode.
 #[must_use]
-pub fn get_state(name: impl AsRef<str>) -> Option<String> {
-    std::env::var(format!("STATE_{}", name.as_ref())).ok()
+pub fn get_state(env: &impl env::Read, name: impl AsRef<str>) -> Option<String> {
+    env.get(format!("STATE_{}", name.as_ref()))
+        .and_then(|value| value.into_string().ok())
 }
 
 /// Wrap an asynchronous function call in a group.
@@ -747,6 +753,17 @@ mod tests {
         let result = super::add_path(&env, "/opt/a:/opt/b");
         assert!(matches!(result, Err(super::AddPathError::Join(_))));
         sim_assert_eq!(file.contents(), "");
+    }
+
+    #[test]
+    fn reads_state_and_debug_mode_from_the_environment() {
+        let env = EnvMap::from_iter([("STATE_pid", "42"), ("RUNNER_DEBUG", "1")]);
+        sim_assert_eq!(super::get_state(&env, "pid"), Some("42".to_string()));
+        assert!(super::is_debug(&env));
+
+        let env = EnvMap::default();
+        sim_assert_eq!(super::get_state(&env, "pid"), None);
+        assert!(!super::is_debug(&env));
     }
 
     #[test]

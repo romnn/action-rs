@@ -23,7 +23,7 @@ fn main() -> color_eyre::Result<()> {
     println!("{inputs:?}");
 
     // Parse a single value as type T
-    let resolve_versions: Option<bool> = MyAction::resolve_versions::<bool>()?;
+    let resolve_versions: Option<bool> = MyAction::resolve_versions::<bool>(&env::OsEnv)?;
     println!("{resolve_versions:?}");
 
     // Parse a single value by its name.
