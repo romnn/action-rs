@@ -41,8 +41,8 @@ name = "action-exec"
 version = "0.0.13"
 dependencies = [
  "action-core",
+ "action-io",
  "indoc",
- "rustix",
  "thiserror",
  "tokio",
  "uuid",

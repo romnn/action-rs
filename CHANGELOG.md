@@ -34,12 +34,16 @@
   or captures the output, passes it to listeners in chunks or whole lines, writes input to stdin,
   and fails with an `ExecError` carrying the exit status on a non-zero exit code or, when asked,
   on output to stderr.
+  Unlike `getExecOutput`, a failed `Exec::output` returns what the tool wrote in that error.
   Like the `delay` option, `Exec::stream_close_timeout` bounds how long output is still read after
   the tool exits, 10 seconds by default.
 - **Breaking: the placeholder `add` function of `action-exec` is removed.**
 - **`action-io` ports `@actions/io`**: `cp`, `mv`, `rm_rf` and `mkdir_p` copy, move and remove
   files and directory trees on tokio, while `which` and `find_in_path` find a tool in the `PATH`
   of a given environment, with `PATHEXT` on Windows.
+  Unlike those of `@actions/io`, the paths they return are absolute, and outside Windows the
+  system decides whether a file may be executed, so a tool the user may only run through a
+  supplementary group is found too.
 - **Breaking: the placeholder `add` function of `action-io` is removed.**
 - **`set_output` sets an output of the step**, through the file `GITHUB_OUTPUT` names or the
   legacy `set-output` command.

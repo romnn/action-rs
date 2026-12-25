@@ -30,7 +30,6 @@
 mod console;
 mod lines;
 mod pipes;
-mod which;
 
 #[cfg(test)]
 mod tests;
@@ -86,12 +85,13 @@ pub enum ExecError {
     },
 
     /// The process exited with a non-zero code or was terminated by a signal.
-    #[error("the process {} failed with {status}", .tool.display())]
+    #[error("the process {} failed with {}", .tool.display(), .output.status)]
     Failed {
         /// The resolved path of the tool.
         tool: PathBuf,
-        /// How the process exited, with its code in [`ExitStatus::code`].
-        status: ExitStatus,
+        /// How the process exited, with its code in [`ExitStatus::code`], and what it wrote, which
+        /// only [`Exec::output`] captures.
+        output: Output,
     },
 
     /// The process wrote to stderr while [`Exec::fail_on_stderr`] was set.
@@ -99,13 +99,18 @@ pub enum ExecError {
     WroteStderr {
         /// The resolved path of the tool.
         tool: PathBuf,
-        /// How the process exited, which is a failure only if the exit code was ignored.
-        status: ExitStatus,
+        /// How the process exited, which is a failure only if the exit code was ignored, and what
+        /// it wrote, which only [`Exec::output`] captures.
+        output: Output,
     },
 }
 
 /// The exit status and the output of a tool, returned by [`Exec::output`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// An error of [`Exec::run`], which does not capture the output, holds one with empty text.
+/// Its [`Debug`] form gives only the size of the text, which may hold a secret, since Rust prints
+/// that form of an error returned from `main` or unwrapped.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Output {
     /// How the process exited.
     pub status: ExitStatus,
@@ -113,6 +118,21 @@ pub struct Output {
     pub stdout: String,
     /// What the process wrote to stderr, with invalid UTF-8 replaced by `U+FFFD`.
     pub stderr: String,
+}
+
+impl std::fmt::Debug for Output {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            status,
+            stdout,
+            stderr,
+        } = self;
+        f.debug_struct("Output")
+            .field("status", status)
+            .field("stdout", &format_args!("{} bytes", stdout.len()))
+            .field("stderr", &format_args!("{} bytes", stderr.len()))
+            .finish()
+    }
 }
 
 type ChunkListener<'a> = Box<dyn FnMut(&[u8]) + Send + 'a>;
@@ -365,7 +385,7 @@ impl<'a> Exec<'a> {
         } = self;
 
         // Resolve the tool
-        let Some(resolved) = which::which(&tool, current_dir.as_deref(), env).await else {
+        let Some(resolved) = locate(&tool, current_dir.as_deref(), env).await else {
             return Err(ExecError::NotFound { tool });
         };
         let tool = resolved;
@@ -428,11 +448,16 @@ impl<'a> Exec<'a> {
         .map_err(io_error)?;
 
         // Judge the outcome
+        let output = Output {
+            status,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
         if !status.success() && !ignore_return_code {
-            return Err(ExecError::Failed { tool, status });
+            return Err(ExecError::Failed { tool, output });
         }
         if fail_on_stderr && stderr.received() {
-            return Err(ExecError::WroteStderr { tool, status });
+            return Err(ExecError::WroteStderr { tool, output });
         }
         Ok(status)
     }
@@ -444,19 +469,34 @@ impl<'a> Exec<'a> {
     ///
     /// # Errors
     ///
-    /// Fails as [`Self::run`] does.
+    /// Fails as [`Self::run`] does, with the captured output in [`ExecError::Failed`] and
+    /// [`ExecError::WroteStderr`], unlike `getExecOutput` of `@actions/exec`, which drops it.
+    /// Neither their message nor their [`Debug`] form shows it, since the output of a
+    /// [`Self::silent`] tool may hold a secret, so report it from the error where that is safe.
     pub async fn output(self, env: &impl env::Read) -> Result<Output, ExecError> {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut exec = self;
         exec.stdout.on_chunk = Some(capture_into(&mut stdout, exec.stdout.on_chunk.take()));
         exec.stderr.on_chunk = Some(capture_into(&mut stderr, exec.stderr.on_chunk.take()));
-        let status = exec.run(env).await?;
-        Ok(Output {
-            status,
-            stdout: decode(stdout),
-            stderr: decode(stderr),
-        })
+        let result = exec.run(env).await;
+        let (stdout, stderr) = (decode(stdout), decode(stderr));
+        match result {
+            Ok(status) => Ok(Output {
+                status,
+                stdout,
+                stderr,
+            }),
+            Err(mut err) => {
+                if let ExecError::Failed { output, .. } | ExecError::WroteStderr { output, .. } =
+                    &mut err
+                {
+                    output.stdout = stdout;
+                    output.stderr = stderr;
+                }
+                Err(err)
+            }
+        }
     }
 }
 
@@ -486,6 +526,22 @@ fn command_line(tool: &Path, args: &[OsString]) -> String {
         line.push_str(&arg.to_string_lossy());
     }
     line
+}
+
+/// Returns the absolute path of the executable file that runs `tool`.
+///
+/// A tool with a directory, such as `./build.sh`, is taken relative to `current_dir`, itself
+/// relative to the working directory of the process.
+/// A bare file name is looked up in the `PATH` of `env`.
+async fn locate(tool: &Path, current_dir: Option<&Path>, env: &impl env::Read) -> Option<PathBuf> {
+    let has_directory = tool.components().nth(1).is_some();
+    let tool = if has_directory {
+        let path = current_dir.map_or_else(|| tool.to_path_buf(), |dir| dir.join(tool));
+        std::path::absolute(path).ok()?
+    } else {
+        tool.to_path_buf()
+    };
+    action_io::which(env, tool).await.ok()
 }
 
 async fn is_dir(path: &Path) -> bool {

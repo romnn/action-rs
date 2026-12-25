@@ -2,7 +2,7 @@
 
 use action_core::env;
 use std::ffi::OsStr;
-use std::fs::{FileType, Metadata};
+use std::fs::FileType;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -70,7 +70,7 @@ pub(crate) fn is_rooted(tool: &OsStr) -> bool {
     tool.as_encoded_bytes().starts_with(b"/")
 }
 
-/// Recognizes executable files by their mode.
+/// Recognizes executable files by asking the system.
 pub(crate) struct Executables;
 
 impl Executables {
@@ -81,17 +81,33 @@ impl Executables {
     /// Returns `path` if it is an executable file.
     pub(crate) async fn find(&self, path: &Path) -> Option<PathBuf> {
         let metadata = tokio::fs::metadata(path).await.ok()?;
-        (metadata.is_file() && is_executable(&metadata)).then(|| path.to_path_buf())
+        (metadata.is_file() && is_executable(path)).then(|| path.to_path_buf())
     }
 }
 
-/// Whether the mode of a file lets anybody execute it, or its owner or group when that is the
-/// current user or group, as `@actions/io` checks it.
-fn is_executable(metadata: &Metadata) -> bool {
-    let mode = metadata.mode();
-    mode & 0o001 != 0
-        || (mode & 0o010 != 0 && metadata.gid() == rustix::process::getgid().as_raw())
-        || (mode & 0o100 != 0 && metadata.uid() == rustix::process::getuid().as_raw())
+/// Whether the current process may execute the file, judged by its effective user and group.
+fn is_executable(path: &Path) -> bool {
+    use rustix::fs::{Access, AtFlags, CWD};
+    may_execute(
+        rustix::fs::accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS),
+        || rustix::fs::access(path, Access::EXEC_OK),
+    )
+}
+
+/// Judges the effective-ID check, falling back to the real-ID check when the effective one cannot
+/// run at all.
+///
+/// `faccessat2` is missing before Linux 5.8 and refused by some container policies, and then every
+/// candidate would look missing.
+fn may_execute(
+    effective: rustix::io::Result<()>,
+    real: impl FnOnce() -> rustix::io::Result<()>,
+) -> bool {
+    match effective {
+        Ok(()) => true,
+        Err(rustix::io::Errno::ACCESS) => false,
+        Err(_) => real().is_ok(),
+    }
 }
 
 /// Creates the executable file `name` in `dir`, creating `dir` if needed, and returns its path.
@@ -112,10 +128,10 @@ mod tests {
     use crate::test_support::{TempDir, read, write};
     use crate::{
         CopyOptions, Error, ExistingDestination, ExistingFile, IntoDirectory, cp, find_in_path, mv,
-        rm_rf,
+        rm_rf, which,
     };
     use action_core::env::EnvMap;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
 
     const RECURSIVE: CopyOptions = CopyOptions {
@@ -137,34 +153,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finds_only_files_the_mode_lets_run() {
+    async fn finds_only_files_the_system_lets_run() {
         let temp = TempDir::new();
         let env = EnvMap::from_iter([("PATH", temp.path())]);
         let tool = create_executable(temp.path(), "tool");
-
-        // Executable by others
-        set_mode(&tool, 0o601);
-        assert_eq!(find_in_path(&env, "tool").await, vec![tool.clone()]);
 
         // Executable by the owner, which is the current user
         set_mode(&tool, 0o700);
         assert_eq!(find_in_path(&env, "tool").await, vec![tool.clone()]);
 
-        // Executable by the group, which only counts for the current group.
-        // New files take the group of their directory on some systems, such as macOS.
-        set_mode(&tool, 0o610);
-        let current_group = std::fs::metadata(&tool).expect("read metadata").gid()
-            == rustix::process::getgid().as_raw();
-        let expected = if current_group {
-            vec![tool.clone()]
-        } else {
-            Vec::new()
-        };
-        assert_eq!(find_in_path(&env, "tool").await, expected);
-
         // Not executable
         set_mode(&tool, 0o644);
         assert_eq!(find_in_path(&env, "tool").await, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn falls_back_only_when_the_effective_check_cannot_run() {
+        use super::may_execute;
+        use rustix::io::Errno;
+
+        // A denial by the effective IDs stands.
+        assert!(!may_execute(Err(Errno::ACCESS), || Ok(())));
+        // An unavailable check falls back to the real IDs.
+        assert!(may_execute(Err(Errno::PERM), || Ok(())));
+        assert!(may_execute(Err(Errno::NOSYS), || Ok(())));
+        assert!(!may_execute(Err(Errno::NOSYS), || Err(Errno::ACCESS)));
+        assert!(may_execute(Ok(()), || Err(Errno::ACCESS)));
+    }
+
+    #[tokio::test]
+    async fn resolves_relative_path_entries_to_absolute_paths() {
+        let temp = TempDir::new();
+        let tool = std::path::absolute(create_executable(temp.path(), "tool"))
+            .expect("absolute temporary directory");
+
+        // The entry leads from the current directory up to the root and down to the tool, so it
+        // names the tool only from there.
+        let current_dir = std::env::current_dir().expect("current directory");
+        let mut entry: PathBuf = current_dir.components().skip(1).map(|_| "..").collect();
+        entry.extend(crate::parent(&tool).components().skip(1));
+        let env = EnvMap::from_iter([("PATH", entry)]);
+
+        // An absolute path still names the tool when it runs in another directory.
+        let resolved = which(&env, "tool").await.expect("find tool");
+        assert!(resolved.is_absolute(), "{resolved:?} is absolute");
+        assert_eq!(
+            std::fs::canonicalize(&resolved).expect("canonical resolved path"),
+            std::fs::canonicalize(&tool).expect("canonical tool path"),
+        );
     }
 
     #[tokio::test]

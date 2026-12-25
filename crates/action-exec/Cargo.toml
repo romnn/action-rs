@@ -35,9 +35,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "time"] }
 
 action-core.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-rustix.workspace = true
+action-io.workspace = true
 
 [dev-dependencies]
 indoc.workspace = true
