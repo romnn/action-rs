@@ -128,8 +128,17 @@ pub fn set_output(
 }
 
 /// Registers a secret which will get masked from logs.
+///
+/// It first ends the current line of stdout, which leaves a blank line in the log when no output is
+/// unfinished.
 pub fn set_secret(secret: impl Into<String>) {
-    issue(&CommandBuilder::new("add-mask", secret).build());
+    // Anywhere but at the start of a line, the runner would print the command with the secret
+    // instead of reading it.
+    // The line is ended in the same write, so neither another thread nor a child process that shares
+    // stdout can start a new one in between.
+    // `println!` would write the two lines one by one.
+    let lines = format!("\n{}\n", CommandBuilder::new("add-mask", secret).build());
+    print!("{lines}");
 }
 
 /// Reads the inputs an action declares in its manifest, as implemented by the `Action` derive.
@@ -688,6 +697,32 @@ mod tests {
         sim_assert_eq!(lines.next(), Some("second line"));
         sim_assert_eq!(lines.next(), Some(delimiter));
         sim_assert_eq!(lines.next(), None);
+    }
+
+    /// Run in a process of its own by [`set_secret_starts_a_line`], which reads its stdout.
+    #[test]
+    #[ignore = "only writes the output another test checks"]
+    fn set_secret_after_an_unfinished_line() {
+        print!("fetching the token... ");
+        super::set_secret("example-secret");
+    }
+
+    #[test]
+    fn set_secret_starts_a_line() {
+        let test = "tests::set_secret_after_an_unfinished_line";
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([test, "--exact", "--ignored", "--nocapture"])
+            .output()
+            .expect("run the test binary");
+        let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
+
+        // The runner registers the mask, and keeps the secret out of the log, only for a command
+        // at the start of a line.
+        let commands: Vec<&str> = stdout
+            .lines()
+            .filter(|line| line.contains("example-secret"))
+            .collect();
+        sim_assert_eq!(commands, ["::add-mask::example-secret"]);
     }
 
     #[test]
