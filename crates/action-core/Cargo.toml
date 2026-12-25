@@ -48,5 +48,9 @@ similar-asserts.workspace = true
 name = "derive"
 required-features = ["derive"]
 
+[[test]]
+name = "derive"
+required-features = ["derive"]
+
 [lints]
 workspace = true

@@ -55,11 +55,16 @@ fn manifest_path(attr: &syn::Attribute) -> syn::Result<syn::LitStr> {
 /// For a struct `MyAction`, the derive generates:
 ///
 /// - a documented `MyActionInput` enum with one variant per input of the manifest;
-/// - an `action_core::Parse` implementation that reads every input from the environment;
+/// - an `action_core::Parse` implementation that reads every input from an environment;
 /// - an `inputs()` associated function and `NAME`, `DESCRIPTION` and `AUTHOR` associated constants,
 ///   where `AUTHOR` is `None` for a manifest without one;
-/// - one associated function per input that parses its value as any `action_core::input::Parse`
-///   type.
+/// - one associated function per input that reads its value from an `action_core::env::Read` and
+///   parses it as any `action_core::input::Parse` type, as in
+///   `MyAction::dry_run::<bool>(&OsEnv)`.
+///
+/// Values are what the environment holds, without falling back to the defaults of the manifest,
+/// which `inputs()` lists as they are declared.
+/// Changing the manifest rebuilds the crate.
 ///
 /// An input's variant is its name in `UpperCamelCase` and its function its name in `snake_case`,
 /// so `registry-token` becomes `RegistryToken` and `registry_token()`.
@@ -96,7 +101,9 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
             r#"a path to an action manifest (action.yml) file needs to be provided with the #[action = "PATH"] attribute"#,
         )
     })?;
-    let manifest = Manifest::from_path(resolve_path(path.value()))
+    let manifest_path = std::path::absolute(resolve_path(path.value()))
+        .map_err(|err| syn::Error::new_spanned(&path, err))?;
+    let manifest = Manifest::from_path(&manifest_path)
         .map_err(|err| syn::Error::new_spanned(&path, error_chain(&err)))?;
     check_generated_names(&manifest, &path)?;
 
@@ -149,18 +156,12 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
             fn parse_from<E: ::action_core::env::Read>(
                 env: &E,
             ) -> ::std::collections::HashMap<Self::Input, ::core::option::Option<::std::string::String>> {
-                Self::inputs().iter().filter_map(|(name, input)| {
+                Self::inputs().keys().filter_map(|name| {
                     let ::core::result::Result::Ok(value) =
                         ::action_core::input::ParseInput::parse_input::<::std::string::String>(env, name);
-                    // Trimmed like the value the runner supplies from the same default.
-                    let default = input
-                        .default
-                        .map(::action_core::input::trim)
-                        .filter(|default| !default.is_empty())
-                        .map(::std::string::ToString::to_string);
                     match ::core::str::FromStr::from_str(name) {
                         ::core::result::Result::Ok(variant) => {
-                            ::core::option::Option::Some((variant, value.or(default)))
+                            ::core::option::Option::Some((variant, value))
                         }
                         ::core::result::Result::Err(()) => ::core::option::Option::None,
                     }
@@ -176,7 +177,15 @@ fn expand(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
         }
     };
 
+    // Cargo rebuilds a crate only for the files the compiler read, and including the manifest makes
+    // it one of them.
+    let manifest_path = manifest_path.to_string_lossy();
+    let track_manifest = quote! {
+        const _: &[u8] = ::core::include_bytes!(#manifest_path);
+    };
+
     Ok(quote! {
+        #track_manifest
         #input_enum
         #input_impl
         #parse_impl
@@ -242,18 +251,17 @@ fn input_impl_methods(manifest: &Manifest) -> TokenStream {
         .map(|name| {
             let fn_name = ident::accessor(name);
             let doc = format!(
-                "Parses the trimmed `{name}` input as `T`, or returns `Ok(None)` when it is unset \
-                 or blank."
+                "Parses the trimmed `{name}` input of `env` as `T`, or returns `Ok(None)` when it \
+                 is unset or blank."
             );
             quote! {
                 #[doc = #doc]
-                pub fn #fn_name<T>() -> ::core::result::Result<
+                pub fn #fn_name<T>(env: &impl ::action_core::env::Read) -> ::core::result::Result<
                     ::core::option::Option<T>,
                     <T as ::action_core::input::Parse>::Error,
                 >
                 where T: ::action_core::input::Parse {
-                    let env = ::action_core::env::OsEnv::default();
-                    ::action_core::input::ParseInput::parse_input::<T>(&env, #name)
+                    ::action_core::input::ParseInput::parse_input::<T>(env, #name)
                 }
             }
         })
@@ -299,5 +307,26 @@ fn input_impl_methods(manifest: &Manifest) -> TokenStream {
         pub const AUTHOR: ::core::option::Option<&str> = #author;
 
         #derived_methods
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use quote::quote;
+
+    /// Cargo rebuilds the crate when a file its code includes changes.
+    #[test]
+    fn includes_the_manifest() {
+        let manifest = "../action-core/examples/myaction.yml";
+        let ast = syn::parse_quote! {
+            #[action = #manifest]
+            struct MyAction;
+        };
+        let generated = super::expand(&ast).expect("expand the derive").to_string();
+
+        let path = std::path::absolute(manifest).expect("absolute manifest path");
+        let path = path.to_str().expect("utf-8 manifest path");
+        let include = quote! { ::core::include_bytes!(#path) }.to_string();
+        assert!(generated.contains(&include), "{include} in {generated}");
     }
 }
