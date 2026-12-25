@@ -14,9 +14,10 @@
   working directory.
   The hash differs from the runner's when a pattern has a reversed range such as `[z-a]`, which
   the runner reads as literal text, or `[!]` or `[^]`, which the runner reads as any character.
-  It also differs when `GITHUB_WORKSPACE` is not the working directory, when a matched path
-  leaves the workspace through `..`, which the runner still hashes, and wherever the globber
-  differs from `@actions/glob`.
+  It also differs when a matched path leaves the workspace through `..`, which the runner still
+  hashes, and wherever the globber differs from `@actions/glob`.
+  Like the runner, and unlike `@actions/glob`, it takes the working directory as the workspace
+  instead of `GITHUB_WORKSPACE`, unless the `workspace` option sets another.
 - **Breaking: the placeholder `add` function of `action-glob` is removed.**
 - **`action_model::Manifest` models an action's metadata file**, `action.yml` or `action.yaml`,
   parsed from a string with `str::parse` or from a file with `Manifest::from_path`.

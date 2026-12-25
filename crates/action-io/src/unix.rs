@@ -617,6 +617,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keeps_a_directory_named_through_a_missing_one() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source");
+        let tools = temp.path().join("tools");
+        write(&source, "source");
+        write(&tools.join("kept.txt"), "kept");
+
+        // Nothing is at `tools/new/..` until the move creates `tools/new`.
+        let dest = tools.join("new").join("..");
+        let result = mv(&source, &dest, ExistingDestination::Replace).await;
+        assert!(
+            matches!(result, Err(Error::Move { .. })),
+            "unexpected result {result:?}"
+        );
+        assert_eq!(read(&source), "source");
+        assert_eq!(read(&tools.join("kept.txt")), "kept");
+    }
+
+    #[tokio::test]
     async fn moves_into_a_directory_through_a_link() {
         let temp = TempDir::new();
         let source = temp.path().join("source.txt");

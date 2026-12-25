@@ -1,6 +1,6 @@
 use crate::{
-    Error, entry_metadata, file_name, link_reaches, metadata, mkdir_p, parent, plain_spelling,
-    platform, reaches_into, rm_rf,
+    Error, entry_metadata, file_name, is_same_entry, link_reaches, metadata, mkdir_p, parent,
+    plain_spelling, platform, reaches_into, rm_rf,
 };
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
@@ -137,12 +137,14 @@ pub async fn mv(
                 path: dest.clone(),
                 source,
             })?;
-    // Canonical paths spell names as the disk does, so names differing only in case still match on
-    // a volume that ignores case.
-    let to = canonical(&dest).await?;
-    let dest_holds_source = canonical(parent(source)).await?.starts_with(&to);
-    let source_holds_dest = source_is_dir && to.starts_with(canonical(source).await?);
-    if is_mount_point || dest_holds_source || source_holds_dest {
+    // Only a destination such as `new/..` has no name here.
+    // It leads to a directory that could not be looked up until its parents were created, so the
+    // caller did not name that directory as the one to replace.
+    if is_mount_point
+        || dest.file_name().is_none()
+        || holds(&dest, parent(source)).await?
+        || (source_is_dir && holds(source, &dest).await?)
+    {
         return Err(move_error(err));
     }
 
@@ -153,6 +155,19 @@ pub async fn mv(
 /// Returns `path` without a trailing separator or `.`, naming the entry itself.
 fn plain(path: &Path) -> PathBuf {
     plain_spelling(path).unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Whether the existing `path` is the directory `dir` or lies inside it.
+///
+/// Entries are compared rather than names, since two spellings of a name can be the same entry on a
+/// volume that ignores case.
+async fn holds(dir: &Path, path: &Path) -> Result<bool, Error> {
+    for step in canonical(path).await?.ancestors() {
+        if is_same_entry(step, dir).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Returns the canonical form of the existing `path`.

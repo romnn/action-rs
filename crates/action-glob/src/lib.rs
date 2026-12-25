@@ -6,7 +6,9 @@
 //! [`hash_files`] computes the hash of the `hashFiles()` expression of runner v2.338.2, which
 //! cache keys depend on.
 //! [ADR 4](https://github.com/romnn/action-rs/blob/main/adr/0004-glob-mirrors-actions-glob-and-hash-files-the-runner.md)
-//! records why the two follow different references.
+//! records why the two follow different references, and
+//! [ADR 5](https://github.com/romnn/action-rs/blob/main/adr/0005-hash-files-takes-the-working-directory-as-the-workspace.md)
+//! why the workspace is the working directory.
 //!
 //! # Examples
 //!
@@ -64,9 +66,6 @@
 //! - The runner does not follow symbolic links unless the expression passes
 //!   `--follow-symbolic-links`, where [`hash_files`] follows them by default, as `@actions/glob`
 //!   does.
-//! - The runner takes its working directory as the workspace, where [`hash_files`] takes
-//!   `GITHUB_WORKSPACE`, and the working directory only where that is unset or empty.
-//!   The two are the same in an action unless the workflow changes the working directory.
 //! - A workspace that ends with a separator contains the files below it, where the text
 //!   comparison of `@actions/glob` 0.7.0 finds none.
 //! - A matched path whose `..` components lead out of the workspace, as they can through `HOME`,
