@@ -151,7 +151,7 @@ pub enum WhichError {
     /// No executable file is found for the tool.
     ///
     /// On Windows, an executable file has an extension listed in `PATHEXT`.
-    /// On other platforms, its mode must let the current user execute it.
+    /// On other platforms, the system must let the current user execute it.
     #[error("unable to locate the executable file {}", .tool.display())]
     NotFound {
         /// The tool as it was given.

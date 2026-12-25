@@ -18,7 +18,7 @@ Lookup first returned the joined `PATH` candidate, which is relative when the `P
   While our own stdout is blocked, the tool stalls too.
   The runner always drains the log, so this matters only for unusual redirection, and the `Exec` docs say so.
 - **Capture completeness depends only on the child's pipes:** output ends at end-of-file or at the post-exit deadline, 10 seconds by default as in the reference, configurable with `Exec::stream_close_timeout`.
-- **Lookup returns absolute paths**, resolving relative `PATH` entries against the process's current directory, where they were checked.
+- **Lookup, which is `action_io::which`, returns absolute paths**, resolving relative `PATH` entries against the process's current directory, where they were checked.
   On Unix a candidate must be executable by the effective user, checked with `faccessat` and `AT_EACCESS`, or by the real user where that check cannot run, such as without `faccessat2`.
 - **Cancellation kills the direct child only.**
 
@@ -32,6 +32,7 @@ Revisit forwarding only if actions need to run with a log reader that can stall.
 
 ## References
 
-- `crates/action-exec/src/lib.rs`, `pipes.rs`, `console.rs`, `which.rs`
+- `crates/action-exec/src/lib.rs`, `pipes.rs`, `console.rs`
+- `crates/action-io/src/which.rs`, `unix.rs`
 - [`@actions/exec`](https://github.com/actions/toolkit/tree/main/packages/exec/src)
 - Reviews of [#33](https://github.com/romnn/action-rs/pull/33)

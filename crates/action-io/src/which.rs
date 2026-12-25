@@ -2,7 +2,8 @@ use crate::{WhichError, is_separator, platform};
 use action_core::env;
 use std::path::{Path, PathBuf};
 
-/// Returns the path the tool `tool` runs from: the first match [`find_in_path`] would return.
+/// Returns the absolute path the tool `tool` runs from: the first match [`find_in_path`] would
+/// return.
 ///
 /// It stops at the first match, without checking the remaining directories of `PATH`.
 ///
@@ -39,10 +40,12 @@ pub async fn which(env: &impl env::Read, tool: impl AsRef<Path>) -> Result<PathB
     })
 }
 
-/// Returns every executable file for the tool `tool` in the directories of `PATH`, in their
-/// order.
+/// Returns the absolute path of every executable file for the tool `tool` in the directories of
+/// `PATH`, in their order.
 ///
 /// `PATH` and, on Windows, `PATHEXT` are read from `env`.
+/// A relative directory in `PATH` is taken relative to the current directory, so a path returned
+/// for it still names the tool when it runs in another directory, unlike that of `@actions/io`.
 /// An empty `tool` matches nothing.
 ///
 /// A rooted `tool`, such as `/usr/bin/git`, or on Windows `\git.exe` or `C:git.exe`, is only
@@ -51,16 +54,13 @@ pub async fn which(env: &impl env::Read, tool: impl AsRef<Path>) -> Result<PathB
 /// searched in `PATH`.
 /// The current directory is only searched when `PATH` lists it.
 ///
-/// Like `@actions/io`, the check that a file is executable is a best-effort guess, not the
-/// operating system's verdict.
 /// On Windows, a file is executable when its extension is listed in `PATHEXT`, ignoring case, and
 /// each extension of `PATHEXT` is also tried appended to `tool`.
 /// The file name is then returned as it is spelled on disk when the two differ only in ASCII
 /// case, and as probed otherwise, such as for `Äpp.EXE` found as `äpp.exe`.
-/// On other platforms, a file is executable when its mode lets anybody execute it, or its owner or
-/// group when that is the current user or the current primary group.
-/// So a file of mode `0601` owned by the current user counts, though the system denies it to its
-/// owner, and supplementary groups do not count.
+/// On other platforms, a file is executable when the system lets the effective user execute it,
+/// where `@actions/io` guesses from the mode of the file.
+/// Where the system cannot check the effective user, the real user counts.
 /// A file whose metadata cannot be read counts as missing.
 pub async fn find_in_path(env: &impl env::Read, tool: impl AsRef<Path>) -> Vec<PathBuf> {
     let executables = platform::Executables::from_env(env);
@@ -73,14 +73,14 @@ pub async fn find_in_path(env: &impl env::Read, tool: impl AsRef<Path>) -> Vec<P
     matches
 }
 
-/// Returns the paths to check for `tool`, in order.
+/// Returns the absolute paths to check for `tool`, in order.
 fn candidates(env: &impl env::Read, tool: &Path) -> Vec<PathBuf> {
     let bytes = tool.as_os_str().as_encoded_bytes();
     if bytes.is_empty() {
         return Vec::new();
     }
     if platform::is_rooted(tool.as_os_str()) {
-        return vec![tool.to_path_buf()];
+        return std::path::absolute(tool).into_iter().collect();
     }
     if bytes.iter().any(|&byte| is_separator(byte)) {
         return Vec::new();
@@ -90,7 +90,7 @@ fn candidates(env: &impl env::Read, tool: &Path) -> Vec<PathBuf> {
     };
     std::env::split_paths(&path)
         .filter(|directory| !directory.as_os_str().is_empty())
-        .map(|directory| directory.join(tool))
+        .filter_map(|directory| std::path::absolute(directory.join(tool)).ok())
         .collect()
 }
 

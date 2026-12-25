@@ -85,10 +85,45 @@ async fn returns_success() {
 #[tokio::test]
 async fn fails_on_a_non_zero_exit_code() {
     let result = shell("exit 3", "exit 3").run(&OsEnv).await;
-    let Err(ExecError::Failed { status, .. }) = result else {
+    let Err(ExecError::Failed { output, .. }) = result else {
         panic!("expected a failed exit status, got {result:?}");
     };
-    assert_eq!(status.code(), Some(3));
+    assert_eq!(output.status.code(), Some(3));
+}
+
+#[tokio::test]
+async fn returns_the_output_of_a_failed_tool() {
+    // Without the output, the reason of a silent failure would be lost.
+    let result = shell(
+        "echo partial; echo reason >&2; exit 3",
+        "echo partial& >&2 echo reason& exit 3",
+    )
+    .silent()
+    .output(&OsEnv)
+    .await;
+    let Err(ExecError::Failed { output, .. }) = result else {
+        panic!("expected a failed exit status, got {result:?}");
+    };
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(lines(&output.stdout), ["partial"]);
+    assert_eq!(lines(&output.stderr), ["reason"]);
+    // The log would show the debug form of an error returned from `main`.
+    let debug = format!("{output:?}");
+    assert!(
+        !debug.contains("partial") && !debug.contains("reason"),
+        "{debug}"
+    );
+
+    // A failure for writing to stderr says what was written.
+    let result = shell("echo reason >&2", ">&2 echo reason")
+        .silent()
+        .fail_on_stderr()
+        .output(&OsEnv)
+        .await;
+    let Err(ExecError::WroteStderr { output, .. }) = result else {
+        panic!("expected a stderr failure, got {result:?}");
+    };
+    assert_eq!(lines(&output.stderr), ["reason"]);
 }
 
 #[tokio::test]
@@ -251,10 +286,10 @@ async fn fails_on_stderr_with_an_ignored_exit_code() {
         .fail_on_stderr()
         .run(&OsEnv)
         .await;
-    let Err(ExecError::WroteStderr { status, .. }) = result else {
+    let Err(ExecError::WroteStderr { output, .. }) = result else {
         panic!("expected a stderr failure, got {result:?}");
     };
-    assert_eq!(status.code(), Some(3));
+    assert_eq!(output.status.code(), Some(3));
 }
 
 #[tokio::test]
@@ -357,31 +392,6 @@ async fn resolves_relative_tools_against_the_working_directory() {
         .await
         .expect("run");
     assert_eq!(lines(&output.stdout), ["relative"]);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn resolves_relative_path_entries_to_absolute_paths() {
-    let tools = TempDir::new();
-    write_echo_script(tools.path());
-
-    // The entry leads from the working directory of this process up to the root and down to the
-    // script, so it names the script only from there.
-    let tools_dir = std::path::absolute(tools.path()).expect("absolute temporary directory");
-    let current_dir = std::env::current_dir().expect("current directory");
-    let mut entry: PathBuf = current_dir.components().skip(1).map(|_| "..").collect();
-    entry.extend(tools_dir.components().skip(1));
-    let env = EnvMap::from_iter([("PATH", entry)]);
-
-    // An absolute path still names the script when the tool runs in another directory.
-    let resolved = crate::which::which(Path::new("echo-arg"), None, &env)
-        .await
-        .expect("resolve the script");
-    assert!(resolved.is_absolute(), "{resolved:?} is absolute");
-    assert_eq!(
-        std::fs::canonicalize(&resolved).expect("canonical resolved path"),
-        std::fs::canonicalize(tools_dir.join("echo-arg")).expect("canonical script path"),
-    );
 }
 
 #[cfg(unix)]
